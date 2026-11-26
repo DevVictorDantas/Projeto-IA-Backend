@@ -1,0 +1,227 @@
+-- =============================================================================
+-- Empresta Aí — esquema do banco de dados (PostgreSQL 15+)
+-- Fonte: espec.md, seção 8 (Modelo de dados). Comentários RNxx/Dxx apontam a regra.
+--
+-- Não são gravados (calculados pela aplicação):
+--   status do objeto (RN10), situação do empréstimo (D05), vencimento efetivo (RN26),
+--   dias faltantes (RN23), dias de atraso de empréstimo em aberto (RN28),
+--   tempo emprestado (RN52), prazo próximo (RN45), feriados e pontos facultativos (RN25).
+--
+-- RN03 (cada conta de perfil Dono vê só os próprios dados) e RN72 (o administrador escolhe
+-- a conta em que trabalha) são garantidas pela API: toda consulta filtra por conta_id.
+-- O banco garante que objeto e contato pertencem a uma conta e que o empréstimo liga
+-- objeto e contato da mesma conta (RN73).
+-- RN67 (sempre um administrador ativo) e as permissões por perfil também são verificadas na API.
+-- =============================================================================
+
+BEGIN;
+
+-- -----------------------------------------------------------------------------
+-- Tipos enumerados
+-- -----------------------------------------------------------------------------
+CREATE TYPE categoria_objeto AS ENUM (            -- RN07
+    'CD', 'DVD/Blu-ray', 'Video game', 'Livro', 'Jogo de tabuleiro', 'Outros'
+);
+
+CREATE TYPE estado_conservacao AS ENUM (          -- RN08 (ordem do melhor para o pior)
+    'Novo', 'Ótimo', 'Bom', 'Regular', 'Danificado'
+);
+
+CREATE TYPE tipo_encerramento AS ENUM (           -- seção 8, D10
+    'Devolvido', 'Não devolvido'
+);
+
+CREATE TYPE perfil_conta AS ENUM (                -- RN63
+    'Administrador', 'Dono'
+);
+
+-- FORA DA ESPEC: permissões por perfil e por módulo, configuradas pelo administrador
+-- (substituem a lista de ações da RN68).
+CREATE TYPE modulo_permissao AS ENUM (
+    'objetos', 'contatos', 'emprestimos', 'pontos_facultativos'
+);
+
+-- -----------------------------------------------------------------------------
+-- Conta (administrador ou dono)
+-- -----------------------------------------------------------------------------
+CREATE TABLE conta (
+    id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    email                   text         NOT NULL,
+    username                text         NOT NULL,                -- RN74; a entrada aceita e-mail ou username (RN75)
+    senha_hash              text         NOT NULL,               -- nunca a senha em texto puro (seção 10)
+    perfil                  perfil_conta NOT NULL DEFAULT 'Dono', -- RN63
+    ativa                   boolean      NOT NULL DEFAULT true,   -- RN66
+    -- HU01 "Sair": tokens emitidos antes deste momento não valem mais (também na troca de senha).
+    sessao_valida_desde     timestamptz,
+    carnaval_nao_util       boolean     NOT NULL DEFAULT true,   -- RN57, RN58
+    cinzas_nao_util         boolean     NOT NULL DEFAULT false,  -- RN57, RN58
+    corpus_christi_nao_util boolean     NOT NULL DEFAULT true,   -- RN57, RN58
+    criado_em               timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT conta_email_formato CHECK (email ~ '^[^\s@]+@[^\s@]+\.[^\s@]+$'),
+    -- RN74: 3 a 30 caracteres, letras sem acento, números, ponto, hífen ou sublinhado (sem "@")
+    CONSTRAINT conta_username_formato CHECK (username ~ '^[A-Za-z0-9._-]{3,30}$')
+);
+-- RN02: e-mail único. LACUNA (RN02): a espec não diz se maiúsculas contam; aqui não contam.
+CREATE UNIQUE INDEX conta_email_unico ON conta (lower(email));
+CREATE UNIQUE INDEX conta_username_unico ON conta (lower(username));   -- RN74: sem diferenciar maiúsculas
+
+-- -----------------------------------------------------------------------------
+-- Permissões por perfil e módulo — FORA DA ESPEC (pedido do dono; substitui RN68–RN70).
+-- O administrador marca, para cada perfil e módulo, o que o perfil pode fazer. Gerenciar contas
+-- e permissões é sempre exclusivo do perfil Administrador e não depende desta tabela.
+--   cadastrar/consultar/editar/excluir: operações no módulo. Em empréstimos, registrar = cadastrar;
+--     renovar, registrar devolução e registrar não devolução = editar. Em pontos_facultativos só
+--     consultar e editar fazem sentido.
+--   exclusivo_dono: MARCADO = também vê (e opera, conforme as outras marcas) os dados das outras
+--     contas; DESMARCADO = só os dados da própria conta.
+-- -----------------------------------------------------------------------------
+CREATE TABLE permissao_perfil (
+    perfil         perfil_conta     NOT NULL,
+    modulo         modulo_permissao NOT NULL,
+    cadastrar      boolean          NOT NULL DEFAULT true,
+    consultar      boolean          NOT NULL DEFAULT true,
+    editar         boolean          NOT NULL DEFAULT true,
+    excluir        boolean          NOT NULL DEFAULT true,
+    exclusivo_dono boolean          NOT NULL DEFAULT false,
+    PRIMARY KEY (perfil, modulo)
+);
+-- Padrão = comportamento da espec: o dono faz tudo só na própria conta (RN03); o administrador
+-- faz tudo em qualquer conta (RN72).
+INSERT INTO permissao_perfil (perfil, modulo, exclusivo_dono)
+SELECT p, m, p = 'Administrador'
+FROM unnest(enum_range(NULL::perfil_conta)) AS p, unnest(enum_range(NULL::modulo_permissao)) AS m;
+
+-- -----------------------------------------------------------------------------
+-- Objeto
+-- -----------------------------------------------------------------------------
+CREATE TABLE objeto (
+    id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    conta_id           uuid               NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
+    nome               text               NOT NULL,
+    categoria          categoria_objeto   NOT NULL,              -- RN07
+    estado_conservacao estado_conservacao NOT NULL,              -- RN08; atualizado na devolução (RN35)
+    criado_em          timestamptz        NOT NULL DEFAULT now(),
+    atualizado_em      timestamptz        NOT NULL DEFAULT now(),
+    -- RN06: 1 a 100 caracteres, desconsiderando espaços nas pontas
+    CONSTRAINT objeto_nome_tamanho CHECK (char_length(btrim(nome)) BETWEEN 1 AND 100),
+    CONSTRAINT objeto_id_conta_unico UNIQUE (id, conta_id)   -- alvo da FK composta do empréstimo (RN73)
+);
+CREATE INDEX objeto_conta_idx ON objeto (conta_id);
+
+-- -----------------------------------------------------------------------------
+-- Contato
+-- -----------------------------------------------------------------------------
+CREATE TABLE contato (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    conta_id    uuid NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
+    nome        text NOT NULL,
+    telefone    text,                                            -- opcional; formato validado na API (RN12)
+    email       text,                                            -- opcional (RN12)
+    observacao  text,
+    CONSTRAINT contato_nome_tamanho  CHECK (char_length(btrim(nome)) BETWEEN 1 AND 100),  -- RN12
+    CONSTRAINT contato_email_formato CHECK (email IS NULL OR email ~ '^[^\s@]+@[^\s@]+\.[^\s@]+$'),
+    CONSTRAINT contato_obs_tamanho   CHECK (observacao IS NULL OR char_length(observacao) <= 500),
+    CONSTRAINT contato_id_conta_unico UNIQUE (id, conta_id)  -- alvo da FK composta do empréstimo (RN73)
+);
+CREATE INDEX contato_conta_idx ON contato (conta_id);
+
+-- -----------------------------------------------------------------------------
+-- Empréstimo
+-- -----------------------------------------------------------------------------
+CREATE TABLE emprestimo (
+    id                         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    conta_id                   uuid NOT NULL REFERENCES conta (id) ON DELETE CASCADE,    -- RN03, RN73
+    objeto_id                  uuid NOT NULL,                                             -- FK composta abaixo
+    contato_id                 uuid,                                                      -- FK composta abaixo
+    data_emprestimo            date NOT NULL,                                             -- RN15, RN16 (validadas na API)
+    prazo_dias                 integer NOT NULL,                                          -- prazo original (RN17)
+    data_limite                date NOT NULL,                                             -- RN18; muda nas renovações (RN30)
+    estado_conservacao_saida   estado_conservacao NOT NULL,                               -- RN19: cópia no momento da saída
+    observacao                 text,                                                      -- RN21
+    encerramento               tipo_encerramento,                                         -- NULL = em aberto
+    data_devolucao             date,                                                      -- RN33, RN34
+    estado_conservacao_retorno estado_conservacao,                                        -- RN33
+    solicitada_pelo_dono       boolean NOT NULL DEFAULT false,                            -- RN37
+    justificativa_devolucao    text,                                                      -- RN37
+    data_prevista_devolucao    date,                                                      -- RN39, RN40
+    motivo_nao_devolucao       text,                                                      -- RN39
+    dias_atraso_devolucao      integer,                                                   -- RN36: gravado no registro (RN59, D31)
+    encerrado_em               timestamptz,                                               -- momento do registro do encerramento
+    -- LACUNA (seção 8, RN55): a espec não diz como lembrar quais textos foram apagados
+    -- na exclusão do contato. Guarda o nome das colunas apagadas, para exibir
+    -- "Texto removido junto com o contato" só onde havia texto.
+    textos_removidos           text[] NOT NULL DEFAULT '{}',
+    -- LACUNA (RN10, RN50): a espec não define desempate entre empréstimos da mesma data;
+    -- usa-se a ordem de registro.
+    criado_em                  timestamptz NOT NULL DEFAULT now(),
+
+    -- RN73: objeto e contato da mesma conta do empréstimo.
+    -- RN56: o histórico sai com o objeto. RN54: excluir o contato só apaga contato_id ("Contato removido").
+    CONSTRAINT emp_objeto_mesma_conta  FOREIGN KEY (objeto_id, conta_id)
+        REFERENCES objeto (id, conta_id) ON DELETE CASCADE,
+    CONSTRAINT emp_contato_mesma_conta FOREIGN KEY (contato_id, conta_id)
+        REFERENCES contato (id, conta_id) ON DELETE SET NULL (contato_id),
+
+    CONSTRAINT emp_prazo_minimo      CHECK (prazo_dias >= 1),                                      -- RN17
+    CONSTRAINT emp_data_limite       CHECK (data_limite >= data_emprestimo + prazo_dias),          -- RN18 + renovações (RN30)
+    CONSTRAINT emp_obs_tamanho       CHECK (observacao IS NULL OR char_length(observacao) <= 500), -- RN21
+    CONSTRAINT emp_justif_tamanho    CHECK (justificativa_devolucao IS NULL
+                                            OR char_length(btrim(justificativa_devolucao)) BETWEEN 5 AND 500),  -- RN37
+    CONSTRAINT emp_motivo_tamanho    CHECK (motivo_nao_devolucao IS NULL
+                                            OR char_length(btrim(motivo_nao_devolucao)) BETWEEN 5 AND 500),     -- RN39
+    CONSTRAINT emp_textos_removidos  CHECK (textos_removidos <@
+                                            ARRAY['observacao', 'justificativa_devolucao', 'motivo_nao_devolucao']::text[]),
+    CONSTRAINT emp_dias_atraso       CHECK (dias_atraso_devolucao IS NULL OR dias_atraso_devolucao >= 0),
+
+    -- Campos de encerramento coerentes com o tipo de encerramento (seção 8)
+    CONSTRAINT emp_em_aberto CHECK (
+        encerramento IS NOT NULL OR (
+            data_devolucao IS NULL AND estado_conservacao_retorno IS NULL AND NOT solicitada_pelo_dono
+            AND justificativa_devolucao IS NULL AND data_prevista_devolucao IS NULL
+            AND motivo_nao_devolucao IS NULL AND dias_atraso_devolucao IS NULL AND encerrado_em IS NULL)
+    ),
+    CONSTRAINT emp_devolvido CHECK (
+        encerramento IS DISTINCT FROM 'Devolvido' OR (
+            data_devolucao IS NOT NULL AND data_devolucao >= data_emprestimo                  -- RN34
+            AND estado_conservacao_retorno IS NOT NULL                                         -- RN33
+            AND dias_atraso_devolucao IS NOT NULL                                              -- RN36
+            AND encerrado_em IS NOT NULL
+            AND data_prevista_devolucao IS NULL AND motivo_nao_devolucao IS NULL
+            -- RN37: justificativa obrigatória se solicitada pelo dono (salvo se apagada com o contato, RN55)
+            AND (NOT solicitada_pelo_dono OR justificativa_devolucao IS NOT NULL
+                 OR 'justificativa_devolucao' = ANY (textos_removidos))
+            AND (solicitada_pelo_dono OR justificativa_devolucao IS NULL))
+    ),
+    CONSTRAINT emp_nao_devolvido CHECK (
+        encerramento IS DISTINCT FROM 'Não devolvido' OR (
+            data_prevista_devolucao IS NOT NULL AND data_prevista_devolucao >= data_emprestimo -- RN40
+            AND (motivo_nao_devolucao IS NOT NULL                                               -- RN39
+                 OR 'motivo_nao_devolucao' = ANY (textos_removidos))                            -- RN55
+            AND encerrado_em IS NOT NULL
+            AND data_devolucao IS NULL AND estado_conservacao_retorno IS NULL
+            AND NOT solicitada_pelo_dono AND justificativa_devolucao IS NULL
+            AND dias_atraso_devolucao IS NULL)
+    )
+);
+-- RN05: no máximo um empréstimo em aberto por objeto
+CREATE UNIQUE INDEX emprestimo_um_aberto_por_objeto ON emprestimo (objeto_id) WHERE encerramento IS NULL;
+CREATE INDEX emprestimo_objeto_idx  ON emprestimo (objeto_id, data_emprestimo DESC);   -- histórico (RN50), RN16
+CREATE INDEX emprestimo_contato_idx ON emprestimo (contato_id) WHERE contato_id IS NOT NULL;  -- RN11, RN20
+CREATE INDEX emprestimo_abertos_idx ON emprestimo (conta_id, data_limite) WHERE encerramento IS NULL;  -- painel (RN44), lista (RN43)
+
+-- -----------------------------------------------------------------------------
+-- Renovação
+-- -----------------------------------------------------------------------------
+CREATE TABLE renovacao (
+    id                   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    emprestimo_id        uuid    NOT NULL REFERENCES emprestimo (id) ON DELETE CASCADE,  -- RN60: sai com o empréstimo
+    data_renovacao       date    NOT NULL,                                                -- RN31
+    dias_adicionais      integer NOT NULL,                                                -- RN30
+    data_limite_anterior date    NOT NULL,                                                -- RN31
+    data_limite_nova     date    NOT NULL,                                                -- RN31
+    CONSTRAINT ren_dias_minimo CHECK (dias_adicionais >= 1),                              -- RN30
+    CONSTRAINT ren_nova_data   CHECK (data_limite_nova = data_limite_anterior + dias_adicionais)  -- RN30
+);
+CREATE INDEX renovacao_emprestimo_idx ON renovacao (emprestimo_id, data_renovacao);
+
+COMMIT;

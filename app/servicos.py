@@ -1,0 +1,158 @@
+"""Peças comuns às rotas de dados: momento atual, erros de regra, status do objeto e textos."""
+
+from collections.abc import Iterable
+from datetime import UTC, date, datetime
+from uuid import UUID
+
+from psycopg2 import sql
+
+from app.nucleo.datas import (
+    DatasEmprestimo,
+    PontosFacultativos,
+    Situacao,
+    dias,
+    fmt,
+    situacao,
+    texto_prazo,
+)
+
+CONTATO_REMOVIDO = "Contato removido"  # RN54
+TEXTO_REMOVIDO = "Texto removido junto com o contato"  # RN55
+TEXTOS_LIVRES = ("observacao", "justificativa_devolucao", "motivo_nao_devolucao")  # RN55
+
+
+def momento_atual() -> datetime:
+    """Dependência com o instante atual. Os testes a substituem para fixar o "hoje" (seção 10)."""
+    return datetime.now(UTC)
+
+
+class ErroRegra(Exception):
+    """Pedido recusado por regra da espec. Vira {"detail": <primeira>, "erros": [todas]}."""
+
+    def __init__(self, erros: str | list[str], status_code: int = 422):
+        self.erros = [erros] if isinstance(erros, str) else list(erros)
+        self.status_code = status_code
+        super().__init__(self.erros[0])
+
+
+def recusar_se(erros: list[str], status_code: int = 422) -> None:
+    if erros:
+        raise ErroRegra(erros, status_code)
+
+
+# ---------- pontos facultativos por conta (RN57) ----------
+
+
+def confs_das_contas(cur, conta_ids: Iterable[UUID]) -> dict[UUID, PontosFacultativos]:
+    ids = list({*conta_ids})
+    if not ids:
+        return {}
+    cur.execute(
+        "SELECT id, carnaval_nao_util, cinzas_nao_util, corpus_christi_nao_util FROM conta WHERE id = ANY(%s)",
+        (ids,),
+    )
+    return {
+        linha["id"]: PontosFacultativos(
+            carnaval=linha["carnaval_nao_util"],
+            cinzas=linha["cinzas_nao_util"],
+            corpus_christi=linha["corpus_christi_nao_util"],
+        )
+        for linha in cur.fetchall()
+    }
+
+
+# ---------- empréstimo ----------
+
+
+def datas_de(linha: dict) -> DatasEmprestimo:
+    """Linha da tabela emprestimo → campos usados pelos cálculos de data."""
+    return DatasEmprestimo(
+        data_emprestimo=linha["data_emprestimo"],
+        data_limite=linha["data_limite"],
+        encerramento=Situacao(linha["encerramento"]) if linha.get("encerramento") else None,
+        data_devolucao=linha.get("data_devolucao"),
+        data_prevista_devolucao=linha.get("data_prevista_devolucao"),
+        dias_atraso_devolucao=linha.get("dias_atraso_devolucao"),
+    )
+
+
+def texto_prazo_lista(emp: DatasEmprestimo, hoje: date, conf: PontosFacultativos) -> str:
+    """Coluna "Data limite" da lista de empréstimos (RN23, RN28), como no protótipo."""
+    if emp.encerramento is None:
+        return f"{fmt(emp.data_limite)} — {texto_prazo(emp, hoje, conf)}"
+    if emp.encerramento is Situacao.DEVOLVIDO:
+        atraso = emp.dias_atraso_devolucao or 0
+        sufixo = f", com atraso de {dias(atraso)}" if atraso > 0 else ""
+        return f"{fmt(emp.data_limite)} — devolvido em {fmt(emp.data_devolucao)}{sufixo}"
+    return f"{fmt(emp.data_limite)} — deveria ter sido devolvido em {fmt(emp.data_prevista_devolucao)}"
+
+
+def textos_livres(linha: dict) -> dict[str, str | None]:
+    """Observação, justificativa e motivo, trocando os apagados com o contato pelo aviso da RN55."""
+    removidos = set(linha.get("textos_removidos") or [])
+    return {campo: TEXTO_REMOVIDO if campo in removidos else linha.get(campo) for campo in TEXTOS_LIVRES}
+
+
+# ---------- objeto (RN10) ----------
+
+
+def status_objeto(
+    aberto: DatasEmprestimo | None,
+    nome_contato_aberto: str | None,
+    ultimo_encerramento: str | None,
+    hoje: date,
+    conf: PontosFacultativos,
+) -> dict:
+    """Status calculado do objeto e o texto exibido na lista e no detalhe (RN10, RN41)."""
+    if aberto is not None:
+        atrasado = situacao(aberto, hoje, conf) is Situacao.ATRASADO
+        texto = f"Emprestado — com {nome_contato_aberto or CONTATO_REMOVIDO} até {fmt(aberto.data_limite)}"
+        return {"status": "Emprestado", "atrasado": atrasado, "texto": texto + (" (atrasado)" if atrasado else "")}
+    if ultimo_encerramento == Situacao.NAO_DEVOLVIDO:
+        return {"status": "Extraviado", "atrasado": False, "texto": "Extraviado"}  # RN41, D30
+    return {"status": "Disponível", "atrasado": False, "texto": "Disponível"}
+
+
+# SQL que traz, para cada objeto, o empréstimo em aberto (RN05: no máximo um) e o encerramento do
+# empréstimo mais recente. LACUNA (RN10, RN50): desempate por ordem de registro.
+SQL_OBJETOS_COM_STATUS = """
+    SELECT o.id, o.conta_id, o.nome, o.categoria, o.estado_conservacao, o.criado_em,
+           ab.id AS emprestimo_aberto_id, ab.data_emprestimo, ab.data_limite, ct.nome AS contato_nome,
+           ult.encerramento AS ultimo_encerramento
+    FROM objeto o
+    LEFT JOIN emprestimo ab ON ab.objeto_id = o.id AND ab.encerramento IS NULL
+    LEFT JOIN contato ct ON ct.id = ab.contato_id
+    LEFT JOIN LATERAL (
+        SELECT e.encerramento FROM emprestimo e WHERE e.objeto_id = o.id
+        ORDER BY e.data_emprestimo DESC, e.criado_em DESC LIMIT 1
+    ) ult ON true
+    WHERE {filtro}
+"""
+
+
+def consulta(base: str, filtro: str | sql.Composable, sufixo: str = "") -> sql.Composed:
+    """Completa uma consulta base (com o marcador {filtro}) sem concatenar texto vindo de fora.
+
+    filtro e sufixo são sempre trechos fixos do código (ou o filtro_conta do Acesso); os valores
+    continuam indo como parâmetros %s.
+    """
+    trecho = filtro if isinstance(filtro, sql.Composable) else sql.SQL(filtro)
+    return sql.SQL(base).format(filtro=trecho) + sql.SQL(sufixo)
+
+
+def objeto_com_status(linha: dict, hoje: date, conf: PontosFacultativos) -> dict:
+    aberto = None
+    if linha["emprestimo_aberto_id"] is not None:
+        aberto = DatasEmprestimo(data_emprestimo=linha["data_emprestimo"], data_limite=linha["data_limite"])
+    st = status_objeto(aberto, linha["contato_nome"], linha["ultimo_encerramento"], hoje, conf)
+    return {
+        "id": linha["id"],
+        "conta_id": linha["conta_id"],
+        "nome": linha["nome"],
+        "categoria": linha["categoria"],
+        "estado_conservacao": linha["estado_conservacao"],
+        "status": st["status"],
+        "status_texto": st["texto"],
+        "atrasado": st["atrasado"],
+        "emprestimo_aberto_id": linha["emprestimo_aberto_id"],
+    }

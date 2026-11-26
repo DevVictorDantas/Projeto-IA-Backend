@@ -4,7 +4,7 @@ Aluno: Victor de Sá Dantas | Data: 10/11/2026
 
 ## Resumo para avaliação
 
-**O que é:** especificação, sem código, do MVP do Empresta Aí, um sistema web para o dono controlar os objetos que empresta. Tem 17 histórias de usuário (HU01–HU17), 62 regras de negócio (RN01–RN62), 33 decisões (D01–D33) e nenhuma questão em aberto. Todos os prompts usados estão em [prompts.md](prompts.md) (Prompts 01–14).
+**O que é:** especificação, sem código, do MVP do Empresta Aí, um sistema web para o dono controlar os objetos que empresta. Tem 20 histórias de usuário (HU01–HU20), 76 regras de negócio (RN01–RN76), 40 decisões (D01–D40) e nenhuma questão em aberto. Todos os prompts usados estão em [prompts.md](prompts.md) (Prompts 01–14).
 
 **Como foi construída:** as funcionalidades vieram dos Prompts 02 a 04. Depois vieram os dois feedbacks (Prompts 05 e 07), o corte para MVP (Prompt 08) e os ajustes finais do dono (Prompts 09 a 12).
 
@@ -29,6 +29,8 @@ Aluno: Victor de Sá Dantas | Data: 10/11/2026
 - Só o empréstimo atrasado não pode ser renovado (RN29, D08).
 - O dono pode excluir qualquer empréstimo registrado por engano (RN60–RN62, HU17, D32).
 - A lista de objetos mostra com quem cada objeto está (RN10, D33).
+- Dois perfis de acesso: o administrador cadastra as contas, define o perfil de cada uma e o que o perfil Dono pode fazer, e pode ver e alterar os dados de qualquer conta (RN63–RN73, HU18–HU20, D34–D38).
+- Entrada com e-mail ou nome de usuário, e sessão que termina após 60 minutos sem uso (RN74–RN76, D39, D40).
 
 **Onde olhar primeiro:** o risco principal está na lógica de datas. Ela está nas RN22–RN28 e na RN59, nos exemplos de vencimento efetivo da seção 7 e nos casos de borda da seção 9. Todos os exemplos com datas foram conferidos por script contra o calendário de 2026.
 
@@ -42,7 +44,8 @@ Proposta de valor do MVP: ao abrir o sistema, o dono sabe onde está cada objeto
 
 ### 2.1 Dentro do escopo do MVP
 
-- Criação de conta, entrada e saída do dono, com e-mail e senha.
+- Entrada com e-mail ou nome de usuário e senha, saída, e fim automático da sessão após 60 minutos sem uso.
+- Dois perfis de acesso, Administrador e Dono. O administrador cadastra as contas, define o perfil de cada uma, desativa e reativa contas, escolhe o que o perfil Dono pode fazer e pode ver e alterar os dados de qualquer conta.
 - Cadastro, consulta, edição e exclusão (CRUD) de objetos: nome, categoria e estado de conservação. Objeto emprestado mostra com quem está e até quando.
 - Cadastro, consulta, edição e exclusão de contatos (amigos para quem os objetos são emprestados).
 - Registro de empréstimo: objeto, contato, data do empréstimo, prazo em dias e observação opcional, com a data limite exibida junto com os dias faltantes.
@@ -65,6 +68,9 @@ Proposta de valor do MVP: ao abrir o sistema, o dono sabe onde está cada objeto
 - Limite máximo de prazo ou de quantidade de renovações.
 - Empréstimo de um mesmo objeto para mais de uma pessoa ao mesmo tempo.
 - Compartilhamento de acervo entre contas.
+- Criação de conta pelo próprio visitante (só o administrador cadastra contas).
+- Permissões diferentes para contas do mesmo perfil e perfis além de Administrador e Dono.
+- Exclusão de conta (a conta é desativada, e os dados ficam guardados).
 - Aplicativo nativo para celular. No celular, o sistema pode ser aberto pelo navegador, mas sem layout próprio para tela pequena.
 
 ### 2.3 Próximas versões (fora do MVP)
@@ -74,8 +80,14 @@ Proposta de valor do MVP: ao abrir o sistema, o dono sabe onde está cada objeto
 
 ## 3. Glossário
 
-- **Dono:** pessoa que usa o sistema e é proprietária dos objetos cadastrados.
-- **Conta:** acesso do dono ao sistema, identificado por e-mail e senha. Cada conta tem o próprio acervo.
+- **Dono:** pessoa que usa o sistema e é proprietária dos objetos cadastrados. No sistema, é a conta de perfil Dono.
+- **Administrador:** conta de perfil Administrador. Cadastra e gerencia as contas, define o que o perfil Dono pode fazer e pode ver e alterar os dados de qualquer conta.
+- **Conta:** acesso ao sistema, identificado por e-mail ou nome de usuário e senha, com um perfil. Cada conta tem o próprio acervo.
+- **Nome de usuário:** identificação curta e única da conta, aceita na entrada no lugar do e-mail (RN74, RN75).
+- **Sessão:** período em que a pessoa fica conectada depois de entrar. Termina após 60 minutos sem nenhuma ação (RN76).
+- **Perfil:** tipo de acesso da conta: Administrador ou Dono (RN63).
+- **Permissão:** ação que o perfil Dono pode ou não fazer, escolhida pelo administrador em uma lista fixa (RN68).
+- **Conta ativa / desativada:** conta desativada não consegue entrar no sistema, mas os dados dela ficam guardados (RN66).
 - **Objeto:** item do dono que pode ser emprestado (CD, video game, livro etc.).
 - **Categoria:** classificação do objeto, escolhida de uma lista (ver RN07).
 - **Estado de conservação:** condição física do objeto, escolhida de uma escala fixa (ver RN08).
@@ -109,8 +121,9 @@ Proposta de valor do MVP: ao abrir o sistema, o dono sabe onde está cada objeto
 
 | Ator | Pode fazer | Não pode fazer |
 | --- | --- | --- |
-| Visitante (sem login) | Criar conta e entrar | Ver ou alterar qualquer dado (RN01) |
-| Dono (com login) | Gerenciar objetos, contatos, empréstimos, renovações, devoluções e registros de não devolução da própria conta; ver o painel e os históricos; escolher os pontos facultativos (RN57); excluir empréstimo registrado por engano (RN60); sair | Ver dados de outra conta (RN03); excluir objeto ou contato com empréstimo em aberto (RN09, RN11); renovar empréstimo atrasado (RN29); emprestar objeto extraviado (RN41); emprestar para contato com empréstimo atrasado (RN20); registrar empréstimo retroativo sobreposto a um empréstimo anterior (RN16) |
+| Visitante (sem login) | Entrar | Criar conta (RN64); ver ou alterar qualquer dado (RN01) |
+| Administrador (com login) | Tudo o que o dono pode fazer, sempre, sem depender de permissões (RN70); cadastrar contas e definir o perfil de cada uma; alterar perfil, redefinir senha, desativar e reativar contas (RN64–RN66); escolher as permissões do perfil Dono (RN68); ver e alterar objetos, contatos e empréstimos de qualquer conta (RN72); sair | Excluir conta; desativar ou tirar o perfil do último administrador ativo (RN67); emprestar objeto de uma conta para contato de outra (RN73); as mesmas restrições de negócio do dono (RN05–RN62) |
+| Dono (com login) | Gerenciar objetos, contatos, empréstimos, renovações, devoluções e registros de não devolução da própria conta; ver o painel e os históricos; escolher os pontos facultativos (RN57); excluir empréstimo registrado por engano (RN60); sair. As ações de cadastro, alteração e exclusão dependem das permissões do perfil Dono (RN68) | Ver dados de outra conta (RN03); fazer ação que o administrador não permitiu (RN71); cadastrar ou gerenciar contas e permissões (RN64); excluir objeto ou contato com empréstimo em aberto (RN09, RN11); renovar empréstimo atrasado (RN29); emprestar objeto extraviado (RN41); emprestar para contato com empréstimo atrasado (RN20); registrar empréstimo retroativo sobreposto a um empréstimo anterior (RN16) |
 | Contato | Nada no sistema; aparece apenas como dado cadastrado pelo dono | Acessar, visualizar ou alterar qualquer informação; receber avisos |
 
 ## 5. Regras de negócio
@@ -119,10 +132,10 @@ Cada regra numerada, atômica e testável.
 
 **Acesso**
 
-- RN01 — Todo acesso a objetos, contatos e empréstimos exige login. Sem login, o sistema mostra apenas as telas de entrar e de criar conta.
-- RN02 — Para criar conta, são obrigatórios um e-mail válido, ainda não usado por outra conta, e uma senha com pelo menos 8 caracteres.
-- RN03 — Cada conta vê e altera apenas os próprios objetos, contatos e empréstimos.
-- RN04 — Se o e-mail ou a senha estiverem errados, o sistema exibe "E-mail ou senha incorretos", sem indicar qual dos dois está errado.
+- RN01 — Todo acesso a objetos, contatos e empréstimos exige login. Sem login, o sistema mostra apenas a tela de entrar.
+- RN02 — Para cadastrar uma conta, são obrigatórios um e-mail válido, ainda não usado por outra conta, um nome de usuário (RN74), uma senha inicial com pelo menos 8 caracteres e o perfil (RN63).
+- RN03 — Cada conta de perfil Dono vê e altera apenas os próprios objetos, contatos e empréstimos. O administrador vê e altera os de qualquer conta (RN72).
+- RN04 — Se o e-mail ou nome de usuário ou a senha estiverem errados, o sistema exibe "Usuário ou senha incorretos", sem indicar qual dos dois está errado.
 
 **Objetos**
 
@@ -218,32 +231,63 @@ Cada regra numerada, atômica e testável.
 - RN61 — Depois da exclusão, tudo o que depende de empréstimos é recalculado como se ele nunca tivesse existido: status do objeto (RN10), bloqueio do contato (RN20), última devolução usada na RN16, painel (RN44) e histórico do objeto (RN50).
 - RN62 — A exclusão não altera o estado de conservação atual do objeto. Se a devolução excluída tiver mudado esse estado (RN35), o dono corrige editando o objeto.
 
+**Perfis, contas e permissões**
+
+- RN63 — Toda conta tem um perfil: Administrador ou Dono. O administrador escolhe o perfil ao cadastrar a conta e pode alterá-lo depois.
+- RN64 — Só o administrador cadastra contas, altera o perfil, redefine a senha (mínimo de 8 caracteres, RN02), desativa e reativa contas. O visitante não cria conta.
+- RN65 — A primeira conta de perfil Administrador é criada na instalação do sistema, fora das telas, com e-mail e senha definidos na configuração do servidor.
+- RN66 — Conta desativada não entra no sistema: com e-mail e senha corretos, o sistema exibe "Conta desativada. Fale com o administrador do sistema"; com e-mail ou senha errados, vale a RN04. Quem estava conectado com a conta perde o acesso na próxima ação. Os objetos, contatos e empréstimos da conta desativada ficam guardados e voltam com a reativação.
+- RN67 — O sistema não permite desativar a última conta de perfil Administrador ativa nem trocar o perfil dela para Dono. A tentativa é recusada com "É preciso manter pelo menos um administrador ativo".
+- RN68 — O administrador escolhe, em uma lista fixa, quais ações o perfil Dono pode fazer: cadastrar objeto (HU02), editar objeto (HU04), excluir objeto (HU05), cadastrar contato (HU06), editar contato e excluir contato (HU07), registrar empréstimo (HU08), renovar empréstimo (HU09), registrar devolução (HU10), registrar não devolução (HU11), escolher os pontos facultativos (HU16) e excluir empréstimo (HU17). A escolha vale para todas as contas de perfil Dono.
+- RN69 — Todas as permissões da RN68 começam permitidas. Uma mudança vale imediatamente para todas as contas de perfil Dono, inclusive as que estão conectadas.
+- RN70 — Consultar objetos, contatos, empréstimos, painel e histórico é sempre permitido ao dono, na própria conta. O perfil Administrador tem sempre todas as permissões e não pode ser restringido.
+- RN71 — Quando uma ação não é permitida, a opção não aparece na tela. Se o pedido chegar mesmo assim, é recusado com "Você não tem permissão para esta ação" e nada é salvo.
+- RN72 — O administrador escolhe em qual conta vai trabalhar, inclusive a própria. O sistema mostra o e-mail da conta escolhida em todas as telas de dados. Todas as regras de objetos, contatos e empréstimos (RN05–RN62) valem para a conta escolhida, inclusive os pontos facultativos dela (RN57).
+- RN73 — Um empréstimo liga sempre um objeto e um contato da mesma conta.
+
+**Entrada e sessão**
+
+- RN74 — Toda conta tem um nome de usuário, definido pelo administrador no cadastro (RN64). É obrigatório, único sem diferenciar maiúsculas de minúsculas e tem de 3 a 30 caracteres, só com letras sem acento, números, ponto, hífen ou sublinhado. Erros: "Já existe uma conta com este nome de usuário" e "O nome de usuário deve ter de 3 a 30 caracteres: letras sem acento, números, ponto, hífen ou sublinhado".
+- RN75 — Para entrar, a pessoa informa o e-mail ou o nome de usuário da conta, mais a senha. Maiúsculas e minúsculas no e-mail e no nome de usuário não fazem diferença.
+- RN76 — A sessão termina após 60 minutos sem nenhuma ação no sistema. Cada ação que consulta ou altera dados (abrir uma lista, salvar, excluir etc.) recomeça a contagem de 60 minutos. Ao fim desse tempo, o sistema volta sozinho para a tela de entrar com a mensagem "Sua sessão expirou. Entre novamente", e qualquer pedido feito com a sessão vencida é recusado sem salvar nada.
+
 ## 6. Histórias de usuário
 
 Datas dos exemplos no calendário de 2026: 02/11 (segunda, feriado de Finados), 06/11 (sexta), 15/11 (domingo, feriado), 17/11 (terça), 19/11 (quinta), 20/11 (sexta, feriado da Consciência Negra), 23/11 (segunda).
 
 ### HU01 — Acessar o sistema
 
-Como dono, quero criar minha conta e entrar com e-mail e senha, para que só eu veja meus objetos e os dados dos meus contatos.
-Regras relacionadas: RN01, RN02, RN03, RN04
+Como dono, quero entrar com o e-mail ou o nome de usuário da conta que o administrador cadastrou para mim, para que só eu veja meus objetos e os dados dos meus contatos.
+Regras relacionadas: RN01, RN03, RN04, RN64, RN66, RN75, RN76
 Critérios de aceite:
 
-- Cenário: criar conta
-  Dado que estou na tela de criar conta
-  Quando informo o e-mail "victor@exemplo.com" e uma senha de 10 caracteres
-  Então a conta é criada e vejo a tela inicial vazia
-- Cenário: e-mail já usado
-  Dado que já existe uma conta com o e-mail "victor@exemplo.com"
-  Quando tento criar outra conta com esse e-mail
-  Então vejo a mensagem "Já existe uma conta com este e-mail" e nada é salvo
-- Cenário: senha curta
-  Dado que estou na tela de criar conta
-  Quando informo uma senha de 6 caracteres
-  Então vejo a mensagem "A senha deve ter pelo menos 8 caracteres" e nada é salvo
+- Cenário: entrar
+  Dado que o administrador cadastrou a conta "victor@exemplo.com", nome de usuário "victor", com perfil Dono
+  Quando entro com esse e-mail e a senha inicial
+  Então vejo a tela inicial vazia
+- Cenário: entrar com o nome de usuário
+  Dado a mesma conta
+  Quando entro com "Victor" e a senha inicial
+  Então vejo a tela inicial
+- Cenário: uso mantém a sessão
+  Dado que entrei às 14:00 e abri a lista de objetos às 14:50
+  Quando chega 15:10
+  Então continuo conectado
+- Cenário: sessão expirada por falta de uso
+  Dado que minha última ação foi às 14:00
+  Quando chega 15:00 sem nenhuma outra ação
+  Então volto sozinho para a tela de entrar com a mensagem "Sua sessão expirou. Entre novamente"
+- Cenário: sem criação de conta
+  Dado que estou na tela de entrar
+  Então não há opção de criar conta
+- Cenário: conta desativada
+  Dado que o administrador desativou a conta "victor@exemplo.com"
+  Quando tento entrar com o e-mail e a senha corretos
+  Então vejo a mensagem "Conta desativada. Fale com o administrador do sistema" e continuo na tela de entrar
 - Cenário: senha errada
   Dado que tenho uma conta
   Quando tento entrar com a senha errada
-  Então vejo a mensagem "E-mail ou senha incorretos" e continuo na tela de entrar
+  Então vejo a mensagem "Usuário ou senha incorretos" e continuo na tela de entrar
 - Cenário: sair
   Dado que estou logado
   Quando escolho "Sair"
@@ -676,6 +720,96 @@ Critérios de aceite:
   Quando excluo esse empréstimo
   Então "Abbey Road" continua com estado "Regular" até eu editar o objeto
 
+### HU18 — Gerenciar contas
+
+Como administrador, quero cadastrar as contas e definir o perfil de cada uma, para controlar quem usa o sistema e com qual tipo de acesso.
+Regras relacionadas: RN02, RN63, RN64, RN65, RN66, RN67, RN74
+Critérios de aceite:
+
+- Cenário: cadastrar conta de dono
+  Dado que estou conectado como administrador
+  Quando cadastro o e-mail "victor@exemplo.com", o nome de usuário "victor", uma senha inicial de 10 caracteres e o perfil Dono
+  Então a conta aparece na lista de contas como "Dono — ativa"
+- Cenário: e-mail já usado
+  Dado que já existe uma conta com o e-mail "victor@exemplo.com"
+  Quando tento cadastrar outra conta com esse e-mail
+  Então vejo a mensagem "Já existe uma conta com este e-mail" e nada é salvo
+- Cenário: nome de usuário já usado
+  Dado que já existe uma conta com o nome de usuário "victor"
+  Quando tento cadastrar outra conta com o nome de usuário "Victor"
+  Então vejo a mensagem "Já existe uma conta com este nome de usuário" e nada é salvo
+- Cenário: nome de usuário inválido
+  Dado que estou cadastrando uma conta
+  Quando informo o nome de usuário "vi"
+  Então vejo a mensagem "O nome de usuário deve ter de 3 a 30 caracteres: letras sem acento, números, ponto, hífen ou sublinhado" e nada é salvo
+- Cenário: senha curta
+  Dado que estou cadastrando uma conta
+  Quando informo uma senha inicial de 6 caracteres
+  Então vejo a mensagem "A senha deve ter pelo menos 8 caracteres" e nada é salvo
+- Cenário: alterar perfil
+  Dado que a conta "victor@exemplo.com" tem perfil Dono
+  Quando altero o perfil dela para Administrador
+  Então, na próxima ação, essa conta passa a ter as opções de administrador
+- Cenário: desativar e reativar
+  Dado que a conta "victor@exemplo.com" tem 3 objetos
+  Quando desativo a conta
+  Então ela não consegue mais entrar
+  E, quando reativo a conta, ela entra de novo e vê os mesmos 3 objetos
+- Cenário: último administrador
+  Dado que sou o único administrador ativo
+  Quando tento desativar a minha conta ou trocar o meu perfil para Dono
+  Então vejo a mensagem "É preciso manter pelo menos um administrador ativo" e nada muda
+- Cenário: dono não gerencia contas
+  Dado que estou conectado com uma conta de perfil Dono
+  Então não vejo a opção de gerenciar contas
+  E, se o pedido chegar mesmo assim, é recusado com "Você não tem permissão para esta ação"
+
+### HU19 — Definir as permissões do perfil Dono
+
+Como administrador, quero escolher o que o perfil Dono pode fazer, para limitar as ações dos donos quando for preciso.
+Regras relacionadas: RN68, RN69, RN70, RN71
+Critérios de aceite:
+
+- Cenário: permissões iniciais
+  Dado que o sistema acabou de ser instalado
+  Quando abro as permissões do perfil Dono
+  Então todas as ações da lista estão permitidas
+- Cenário: retirar uma permissão
+  Dado que retiro a permissão "Excluir objeto" do perfil Dono
+  Quando uma conta de perfil Dono abre o objeto "Abbey Road"
+  Então a opção de excluir não aparece
+  E, se o pedido de exclusão chegar mesmo assim, é recusado com "Você não tem permissão para esta ação" e o objeto continua cadastrado
+- Cenário: consulta continua liberada
+  Dado que retirei todas as permissões do perfil Dono
+  Quando uma conta de perfil Dono entra no sistema
+  Então ela ainda vê os próprios objetos, contatos, empréstimos, o painel e os históricos
+- Cenário: administrador não é limitado
+  Dado que retirei a permissão "Excluir objeto" do perfil Dono
+  Quando, como administrador, excluo um objeto sem empréstimo em aberto
+  Então o objeto é excluído
+
+### HU20 — Trabalhar nos dados de qualquer conta
+
+Como administrador, quero ver e alterar os objetos, contatos e empréstimos de qualquer conta, para dar suporte aos donos.
+Regras relacionadas: RN03, RN05–RN62, RN72, RN73
+Critérios de aceite:
+
+- Cenário: escolher a conta
+  Dado que estou conectado como administrador
+  Quando escolho a conta "victor@exemplo.com"
+  Então vejo os objetos, contatos, empréstimos e o painel dessa conta, com "victor@exemplo.com" indicado na tela
+- Cenário: alteração vale para o dono
+  Dado que escolhi a conta "victor@exemplo.com"
+  Quando cadastro o objeto "Abbey Road"
+  Então, ao entrar com "victor@exemplo.com", o dono vê "Abbey Road" na lista de objetos
+- Cenário: regras de negócio continuam valendo
+  Dado que escolhi a conta "victor@exemplo.com" e o contato "Bruno Lima" dessa conta tem empréstimo atrasado
+  Quando tento registrar um novo empréstimo para "Bruno Lima"
+  Então o empréstimo é recusado como na RN20
+- Cenário: sem mistura de contas
+  Dado que escolhi a conta "victor@exemplo.com"
+  Então só posso escolher objetos e contatos dessa conta ao registrar um empréstimo
+
 ## 7. Estados do empréstimo
 
 Os estados Ativo e Atrasado são calculados a partir do momento atual (horário de Brasília) e do vencimento efetivo. Devolvido e Não devolvido são estados finais gravados pelo dono.
@@ -719,7 +853,10 @@ Os dois últimos exemplos usam a sugestão inicial da RN58; se o dono mudar a co
 | --- | --- | --- | --- |
 | id | identificador | sim | gerado pelo sistema |
 | email | texto | sim | único, RN02 |
+| username | texto (3–30) | sim | nome de usuário; único sem diferenciar maiúsculas (RN74) |
 | senha | texto | sim | mínimo de 8 caracteres (RN02); guardada de forma cifrada, nunca em texto puro |
+| perfil | enumeração | sim | Administrador ou Dono (RN63) |
+| ativa | booleano | sim | começa ativa; conta desativada não entra (RN66) |
 | carnaval_nao_util | booleano | sim | RN57; começa marcado (RN58) |
 | cinzas_nao_util | booleano | sim | RN57; começa desmarcado (RN58) |
 | corpus_christi_nao_util | booleano | sim | RN57; começa marcado (RN58) |
@@ -785,11 +922,20 @@ Valores calculados, não gravados: vencimento efetivo (RN26), situação (se `en
 | data_limite_anterior | data | sim | RN31 |
 | data_limite_nova | data | sim | RN31 |
 
+**Permissão do perfil Dono**
+
+| Atributo | Tipo | Obrigatório | Observação |
+| --- | --- | --- | --- |
+| acao | enumeração | sim | uma das ações da RN68; uma linha por ação |
+| permitida | booleano | sim | começa permitida (RN69) |
+
 **Não gravados:** os feriados nacionais e as datas dos pontos facultativos são calculados pelo sistema (RN25); só a escolha do dono fica gravada na Conta; o painel é calculado a partir dos empréstimos em aberto (RN44); o histórico é a consulta dos empréstimos de um objeto (RN50).
 
 **Relacionamentos**
 
 - Conta 1 — N Objeto; Conta 1 — N Contato
+- Empréstimo: objeto e contato sempre da mesma conta (RN73)
+- Permissão do perfil Dono: tabela única do sistema, sem ligação com uma conta (RN68)
 - Objeto 1 — N Empréstimo (no máximo 1 em aberto, RN05)
 - Contato 1 — N Empréstimo
 - Empréstimo 1 — N Renovação (as renovações são excluídas junto com o empréstimo, RN60)
@@ -799,7 +945,19 @@ Valores calculados, não gravados: vencimento efetivo (RN26), situação (se `en
 | Situação | Comportamento esperado | Regra |
 | --- | --- | --- |
 | Acessar uma tela de dados sem login (ex.: pelo endereço da lista de objetos) | Redireciona para a tela de entrar | RN01 |
-| Criar conta com e-mail já usado | "Já existe uma conta com este e-mail" | RN02 |
+| Cadastrar conta com e-mail já usado | "Já existe uma conta com este e-mail" | RN02 |
+| Cadastrar conta com nome de usuário já usado, mesmo com outras maiúsculas | "Já existe uma conta com este nome de usuário" | RN74 |
+| Entrar com e-mail ou nome de usuário inexistente, ou senha errada | "Usuário ou senha incorretos" | RN04 |
+| 60 minutos sem nenhuma ação, com a tela aberta | Volta para a tela de entrar: "Sua sessão expirou. Entre novamente" | RN76 |
+| Pedido enviado com sessão vencida (ex.: tela aberta em outra aba) | Recusado, nada é salvo, e a tela volta para a de entrar | RN76 |
+| Visitante tenta criar conta (ex.: chamando o servidor direto) | Recusado; só o administrador cadastra contas | RN64 |
+| Entrar com conta desativada e senha correta | "Conta desativada. Fale com o administrador do sistema" | RN66 |
+| Conta desativada enquanto estava conectada | Perde o acesso na próxima ação e volta para a tela de entrar | RN66 |
+| Desativar ou trocar para Dono o último administrador ativo | "É preciso manter pelo menos um administrador ativo" | RN67 |
+| Dono faz ação sem permissão (ex.: pedido enviado direto ao servidor) | "Você não tem permissão para esta ação"; nada é salvo | RN71 |
+| Permissão retirada enquanto o dono está com a tela aberta | O pedido seguinte é recusado com "Você não tem permissão para esta ação" | RN69, RN71 |
+| Dono tenta ver dados de outra conta (ex.: pelo endereço de um objeto de outra conta) | Tratado como inexistente | RN03 |
+| Empréstimo com objeto de uma conta e contato de outra | Recusado | RN73 |
 | Tentar emprestar objeto já emprestado ou extraviado | Objeto não aparece na lista de seleção; se o pedido chegar mesmo assim, é recusado | RN05, RN14, RN41 |
 | Tentar emprestar para contato com empréstimo atrasado | Recusado com mensagem; o contato volta a poder receber empréstimos quando os atrasos forem encerrados | RN20 |
 | Contato com empréstimo em tolerância (não atrasado) | Pode receber novo empréstimo normalmente | RN20, RN26 |
@@ -855,7 +1013,7 @@ Valores calculados, não gravados: vencimento efetivo (RN26), situação (se `en
 - **Desempenho:** a lista de objetos, a de empréstimos, a tela inicial e o histórico de um objeto abrem em até 2 segundos com até 1.000 objetos e 5.000 empréstimos cadastrados na conta.
 - **Usabilidade:** a data limite e os dias faltantes aparecem juntos e na hora, enquanto o dono digita o prazo (RN23). Datas no formato DD/MM/AAAA. O painel fica no topo da tela inicial, sem precisar abrir outra tela.
 - **Acessibilidade:** campos com rótulos legíveis por leitor de tela, contraste mínimo WCAG 2.1 AA, e situações (Vigente/Atrasado/Encerrado) e itens do painel indicados por texto, não só por cor ou ícone.
-- **Privacidade (LGPD):** os contatos são dados pessoais de terceiros. O sistema guarda apenas o necessário (nome e, se o dono quiser, telefone e e-mail), não compartilha esses dados, exige login para qualquer acesso (RN01) e separa os dados por conta (RN03). Ao excluir um contato, saem do sistema o cadastro, o vínculo com os empréstimos (RN54) e os textos livres dos empréstimos dele (RN55), porque podem conter informação pessoal ("Bruno perdeu o jogo na mudança"). Antes da exclusão, o sistema informa ao dono o que será apagado.
+- **Privacidade (LGPD):** os contatos são dados pessoais de terceiros. O sistema guarda apenas o necessário (nome e, se o dono quiser, telefone e e-mail), não compartilha esses dados, exige login para qualquer acesso (RN01) e separa os dados por conta (RN03). Além do dono, só as contas de perfil Administrador acessam esses dados, para dar suporte (RN72). Ao excluir um contato, saem do sistema o cadastro, o vínculo com os empréstimos (RN54) e os textos livres dos empréstimos dele (RN55), porque podem conter informação pessoal ("Bruno perdeu o jogo na mudança"). Antes da exclusão, o sistema informa ao dono o que será apagado.
 - **Segurança:** senhas guardadas de forma cifrada; acesso apenas por conexão segura (HTTPS).
 - **Horário de referência:** todos os cálculos de vencimento, atraso e prazo próximo e o "hoje" das validações de data usam o horário de Brasília (America/Sao_Paulo), independentemente do fuso do computador (RN22, RN24).
 - **Calendário de feriados:** os feriados nacionais e as datas dos pontos facultativos, fixos e móveis, são calculados pelo sistema para qualquer ano, sem tabela mantida à mão (RN25). Só a escolha do dono sobre os pontos facultativos é gravada (RN57).
@@ -899,6 +1057,13 @@ Valores calculados, não gravados: vencimento efetivo (RN26), situação (se `en
 | D31 | Mudar os pontos facultativos recalcula os empréstimos em aberto, mas não as devoluções já registradas, cujos dias de atraso ficam gravados | Recalcular também o histórico; aplicar a mudança só a empréstimos novos | O dono vê o efeito da escolha na hora nos empréstimos em andamento, e o histórico não muda depois de fechado. É a única exceção à D05 |
 | D32 | O dono pode excluir qualquer empréstimo, em aberto ou encerrado, com confirmação; não há função de desfazer devolução | Excluir só empréstimos em aberto; função "desfazer devolução" que reabre o empréstimo | Definição do dono: ele tem controle total do acervo. Um único mecanismo corrige qualquer registro errado; uma devolução indevida é corrigida excluindo o empréstimo e registrando-o de novo com a data original |
 | D33 | A lista de objetos mostra com quem está cada objeto emprestado e até quando | Mostrar só o status "Emprestado" | Atende diretamente à proposta de valor ("saber onde está cada objeto") sem abrir outra tela |
+| D34 | Dois perfis, Administrador e Dono; só o administrador cadastra contas e define o perfil de cada uma | Visitante cria a própria conta; os dois caminhos ao mesmo tempo | Definição do dono: o administrador controla quem usa o sistema |
+| D35 | O administrador vê e altera os dados de qualquer conta, escolhendo a conta em que vai trabalhar | Administrador só gerencia contas, sem ver os dados; administrador só consulta | Definição do dono: controle geral do sistema. O acesso a dados pessoais de contatos passa a incluir os administradores, e a seção 10 (LGPD) registra isso |
+| D36 | As permissões são por perfil, em uma lista fixa de ações; o perfil Administrador tem sempre todas, e a consulta é sempre liberada ao dono | Permissões por conta; permissões também para o administrador; consulta configurável | Definição do dono ("o administrador determina o que cada perfil pode fazer"). Fixar o administrador evita que o sistema fique sem ninguém capaz de gerenciá-lo; sem consulta, a conta de dono não teria uso |
+| D37 | A primeira conta administradora é criada na instalação, pela configuração do servidor | Primeira conta criada vira administradora; tela de instalação | Sem criação de conta pelo visitante, alguém precisa existir antes; a configuração do servidor não fica exposta na internet |
+| D38 | Conta é desativada, não excluída; sempre há pelo menos um administrador ativo | Excluir a conta e os dados; permitir ficar sem administrador | Desativar é reversível e não apaga histórico; sem administrador ninguém cadastraria contas |
+| D39 | A entrada aceita o e-mail ou o nome de usuário da conta | Só e-mail; só nome de usuário | Definição do dono: nome de usuário é mais curto de digitar, e o e-mail continua valendo |
+| D40 | A sessão termina após 60 minutos sem uso; cada ação recomeça a contagem | Prazo fixo de 60 minutos a partir da entrada; sessão sem prazo | Definição do dono: quem está usando não é desconectado no meio do trabalho, e o computador esquecido aberto se desconecta sozinho |
 
 ## 12. Questões em aberto
 

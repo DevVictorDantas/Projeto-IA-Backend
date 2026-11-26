@@ -1,0 +1,22 @@
+# API
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+email-validator==2.4.0
+
+# Configuração: variáveis do arquivo .env (lidas com os.getenv)
+python-dotenv==1.2.4
+
+# Banco de dados (PostgreSQL, SQL puro)
+psycopg2-binary==2.9.13
+
+# Segurança: tokens JWT e hash de senha (bcrypt; argon2 só para converter senhas antigas)
+PyJWT==2.15.1
+pwdlib[argon2,bcrypt]==0.4.2
+bcrypt==5.0.0
+
+# Fuso horário America/Sao_Paulo em qualquer sistema (RN22)
+tzdata==2026.6
+
+# Testes
+pytest==9.2.0
+httpx==0.28.1

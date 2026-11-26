@@ -1,0 +1,257 @@
+"""Segurança: hash de senha (bcrypt), token JWT e as dependências que protegem as rotas.
+
+A cada requisição protegida, a conta é relida do banco: conta desativada (RN66), perfil
+alterado (RN63) ou permissão retirada (RN69) valem na hora, sem esperar o token vencer.
+
+Sessão por inatividade (RN76): o token vale 60 minutos, mas cada requisição autenticada
+devolve um token novo, com mais 60 minutos, nos cabeçalhos X-Token e X-Token-Expira-Em.
+O frontend troca o token guardado a cada resposta; sem uso por 60 minutos, o último token
+vence e a sessão acaba.
+"""
+
+import os
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any
+from uuid import UUID
+
+import jwt
+from fastapi import Depends, HTTPException, Query, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg2 import sql
+from psycopg2.extensions import connection as Conexao
+from pwdlib import PasswordHash
+from pwdlib.hashers.argon2 import Argon2Hasher
+from pwdlib.hashers.bcrypt import BcryptHasher
+
+from app.db import get_conexao  # também carrega o backend/.env
+
+JWT_SECRET = os.getenv("JWT_SECRET", "")
+JWT_EXPIRA_MINUTOS = int(os.getenv("JWT_EXPIRA_MINUTOS", "60"))  # RN76
+JWT_ALGORITMO = "HS256"
+CABECALHO_TOKEN = "X-Token"  # token renovado (RN76)
+CABECALHO_EXPIRA_EM = "X-Token-Expira-Em"  # quando ele vence, em ISO 8601 (UTC)
+
+# Mensagens da espec
+MSG_LOGIN_INVALIDO = "Usuário ou senha incorretos"  # RN04
+MSG_CONTA_DESATIVADA = "Conta desativada. Fale com o administrador do sistema"  # RN66
+MSG_SESSAO_EXPIRADA = "Sua sessão expirou. Entre novamente"  # RN76
+MSG_SEM_PERMISSAO = "Você não tem permissão para esta ação"  # RN71
+# LACUNA (RN01): a espec só diz que, sem login, a tela volta para a de entrar; não define texto.
+MSG_SEM_LOGIN = "Entre para continuar"
+
+PERFIL_ADMIN = "Administrador"
+PERFIL_DONO = "Dono"
+
+# Senhas guardadas com bcrypt (custo 12). O argon2 fica só para conferir senhas gravadas antes da
+# troca: no próximo login certo, a senha é regravada em bcrypt (senha_confere_e_atualiza).
+CUSTO_BCRYPT = 12
+_hash = PasswordHash((BcryptHasher(rounds=CUSTO_BCRYPT), Argon2Hasher()))
+# Hash de uma senha qualquer, usado quando a conta não existe: o tempo de resposta fica igual
+# ao de uma senha errada e não revela quais e-mails/usuários existem (RN04).
+_HASH_FICTICIO = _hash.hash("senha-ficticia-para-tempo-constante")
+
+# O bcrypt só aceita senhas de até 72 bytes. LACUNA: a espec (RN02) só define o mínimo; o máximo
+# vem do bcrypt. Em letras sem acento, 72 bytes = 72 caracteres.
+SENHA_MAXIMA_BYTES = 72
+MSG_SENHA_LONGA = "A senha deve ter no máximo 72 caracteres"
+
+
+def senha_cabe_no_bcrypt(senha: str) -> bool:
+    return len(senha.encode("utf-8")) <= SENHA_MAXIMA_BYTES
+
+
+def gerar_hash_senha(senha: str) -> str:
+    return _hash.hash(senha)
+
+
+def senha_confere_e_atualiza(senha: str, senha_hash: str | None) -> tuple[bool, str | None]:
+    """Confere a senha. Devolve (confere, hash_novo); hash_novo vem preenchido quando a senha
+    estava num formato antigo (argon2) e deve ser regravada em bcrypt."""
+    if senha_hash is None or not senha_cabe_no_bcrypt(senha):
+        _hash.verify("senha-ficticia-para-tempo-constante", _HASH_FICTICIO)  # mesmo tempo de resposta
+        return False, None
+    return _hash.verify_and_update(senha, senha_hash)
+
+
+
+def _segredo() -> str:
+    if len(JWT_SECRET) < 32:
+        raise RuntimeError("Defina JWT_SECRET no backend/.env com pelo menos 32 caracteres")
+    return JWT_SECRET
+
+
+def criar_token(conta_id: UUID | str, agora: datetime) -> tuple[str, datetime]:
+    """Gera o token da sessão. Devolve o token e o momento em que expira (RN76)."""
+    expira_em = agora + timedelta(minutes=JWT_EXPIRA_MINUTOS)
+    carga = {"sub": str(conta_id), "iat": agora, "exp": expira_em}
+    return jwt.encode(carga, _segredo(), algorithm=JWT_ALGORITMO), expira_em
+
+
+def ler_token(token: str) -> dict[str, Any]:
+    """Valida assinatura e validade. Levanta HTTP 401 com a mensagem da espec."""
+    try:
+        return jwt.decode(token, _segredo(), algorithms=[JWT_ALGORITMO], options={"require": ["sub", "exp", "iat"]})
+    except jwt.ExpiredSignatureError:
+        raise _nao_autorizado(MSG_SESSAO_EXPIRADA) from None
+    except jwt.InvalidTokenError:
+        raise _nao_autorizado(MSG_SEM_LOGIN) from None
+
+
+def _nao_autorizado(mensagem: str) -> HTTPException:
+    return HTTPException(status.HTTP_401_UNAUTHORIZED, mensagem, headers={"WWW-Authenticate": "Bearer"})
+
+
+def buscar_conta_para_login(conexao: Conexao, login: str) -> dict | None:
+    """Conta pelo e-mail ou pelo nome de usuário, sem diferenciar maiúsculas (RN75)."""
+    with conexao.cursor() as cur:
+        cur.execute(
+            "SELECT id, email, username, senha_hash, perfil, ativa FROM conta"
+            " WHERE lower(email) = lower(%s) OR lower(username) = lower(%s)",
+            (login, login),
+        )
+        return cur.fetchone()
+
+
+_bearer = HTTPBearer(auto_error=False)
+
+
+def conta_atual(
+    credenciais: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    conexao: Annotated[Conexao, Depends(get_conexao)],
+    request: Request,
+) -> dict:
+    """Dependência das rotas protegidas: exige token válido (RN01, RN76) e conta ativa (RN66).
+
+    Renova a sessão (RN76): guarda um token novo, válido por mais 60 minutos, que o middleware
+    renovar_sessao (main.py) põe nos cabeçalhos de QUALQUER resposta deste pedido — inclusive
+    as de erro (422, 409, 403), porque um pedido recusado também é uma ação do usuário.
+    Tokens emitidos antes de "Sair" (sessao_valida_desde) não valem mais (HU01).
+    """
+    if credenciais is None:
+        raise _nao_autorizado(MSG_SEM_LOGIN)
+    carga = ler_token(credenciais.credentials)
+    try:
+        conta_id = UUID(carga["sub"])
+    except ValueError:
+        raise _nao_autorizado(MSG_SEM_LOGIN) from None
+    with conexao.cursor() as cur:
+        cur.execute(
+            "SELECT id, email, username, perfil, ativa, sessao_valida_desde FROM conta WHERE id = %s", (conta_id,)
+        )
+        conta = cur.fetchone()
+    if conta is None:
+        raise _nao_autorizado(MSG_SEM_LOGIN)
+    desde = conta.pop("sessao_valida_desde")
+    if desde is not None and carga["iat"] <= int(desde.timestamp()):
+        raise _nao_autorizado(MSG_SEM_LOGIN)  # token de antes do "Sair" ou da troca de senha
+    if not conta["ativa"]:
+        raise _nao_autorizado(MSG_CONTA_DESATIVADA)
+    request.state.token_renovado = criar_token(conta["id"], datetime.now(UTC))
+    return conta
+
+
+def encerrar_sessoes(cur, conta_id: UUID) -> None:
+    """Invalida todos os tokens já emitidos para a conta ("Sair", troca de senha)."""
+    cur.execute("UPDATE conta SET sessao_valida_desde = %s WHERE id = %s", (datetime.now(UTC), conta_id))
+
+
+ContaAtual = Annotated[dict, Depends(conta_atual)]
+
+
+def exigir_admin(conta: ContaAtual) -> dict:
+    """Só o perfil Administrador: gerenciar contas (RN64) e permissões."""
+    if conta["perfil"] != PERFIL_ADMIN:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
+    return conta
+
+
+# -----------------------------------------------------------------------------
+# Permissões por perfil e módulo — FORA DA ESPEC (pedido do dono; substitui RN68–RN70).
+# O administrador marca, por perfil e módulo: cadastrar, consultar, editar, excluir e
+# "exclusivo dono". "Exclusivo dono" MARCADO = também vê e opera nos dados das outras contas;
+# DESMARCADO = só nos da própria conta. Gerenciar contas e permissões é sempre só do
+# perfil Administrador (exigir_admin), sem depender dessas marcas.
+# -----------------------------------------------------------------------------
+MODULOS = ("objetos", "contatos", "emprestimos", "pontos_facultativos")
+OPERACOES = ("cadastrar", "consultar", "editar", "excluir")
+# LACUNA: a espec não define mensagem para conta inexistente.
+MSG_CONTA_NAO_ENCONTRADA = "Conta não encontrada"
+
+
+@dataclass(frozen=True)
+class Acesso:
+    """Resultado de exigir_permissao: quem pede e em quais contas pode agir neste módulo."""
+
+    conta: dict  # conta da sessão
+    modulo: str
+    outras_contas: bool  # marca "exclusivo dono" do perfil neste módulo
+    conta_escolhida: UUID | None  # ?conta=<id> na URL; None = sem escolha
+
+    @property
+    def conta_alvo(self) -> UUID:
+        """Conta em que um cadastro novo é gravado: a escolhida ou a própria."""
+        return self.conta_escolhida or self.conta["id"]
+
+    def pode_agir_na_conta(self, conta_id: UUID) -> bool:
+        """Para editar/excluir/detalhar um registro: a conta dele está ao alcance?"""
+        if self.conta_escolhida is not None:
+            return conta_id == self.conta_escolhida
+        return self.outras_contas or conta_id == self.conta["id"]
+
+    def filtro_conta(self, coluna: str = "conta_id") -> tuple[sql.Composable, tuple]:
+        """Condição WHERE para listagens. Ex.: cond, params = acesso.filtro_conta("o.conta_id")."""
+        identificador = sql.Identifier(*coluna.split("."))
+        if self.conta_escolhida is not None:
+            return sql.SQL("{} = %s").format(identificador), (self.conta_escolhida,)
+        if self.outras_contas:
+            return sql.SQL("TRUE"), ()
+        return sql.SQL("{} = %s").format(identificador), (self.conta["id"],)
+
+
+def ler_permissoes(conexao: Conexao, perfil: str, modulo: str) -> dict | None:
+    with conexao.cursor() as cur:
+        cur.execute(
+            "SELECT cadastrar, consultar, editar, excluir, exclusivo_dono FROM permissao_perfil"
+            " WHERE perfil = %s AND modulo = %s",
+            (perfil, modulo),
+        )
+        return cur.fetchone()
+
+
+def exigir_permissao(modulo: str, operacao: str):
+    """Dependência das rotas de dados. Devolve um Acesso com o alcance de contas.
+
+    Uso:
+        @router.get("/objetos")
+        def listar(acesso: Annotated[Acesso, Depends(exigir_permissao("objetos", "consultar"))], ...):
+            cond, params = acesso.filtro_conta("conta_id")
+
+    Aceita ?conta=<id> para trabalhar numa conta específica (RN72), o que exige a marca
+    "exclusivo dono" no módulo quando a conta não é a própria.
+    """
+    if modulo not in MODULOS or operacao not in OPERACOES:
+        raise ValueError(f"Permissão desconhecida: {modulo}.{operacao}")
+
+    def verificar(
+        conta: ContaAtual,
+        conexao: Annotated[Conexao, Depends(get_conexao)],
+        conta_escolhida: Annotated[
+            UUID | None, Query(alias="conta", description="Conta em que trabalhar (padrão: a própria)")
+        ] = None,
+    ) -> Acesso:
+        permissoes = ler_permissoes(conexao, conta["perfil"], modulo)
+        if permissoes is None or not permissoes[operacao]:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
+        if conta_escolhida == conta["id"]:
+            conta_escolhida = None
+        if conta_escolhida is not None:
+            if not permissoes["exclusivo_dono"]:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
+            with conexao.cursor() as cur:
+                cur.execute("SELECT 1 FROM conta WHERE id = %s", (conta_escolhida,))
+                if cur.fetchone() is None:
+                    raise HTTPException(status.HTTP_404_NOT_FOUND, MSG_CONTA_NAO_ENCONTRADA)
+        return Acesso(conta, modulo, permissoes["exclusivo_dono"], conta_escolhida)
+
+    return verificar
