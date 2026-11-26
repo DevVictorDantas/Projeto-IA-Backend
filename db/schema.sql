@@ -12,6 +12,10 @@
 -- O banco garante que objeto e contato pertencem a uma conta e que o empréstimo liga
 -- objeto e contato da mesma conta (RN73).
 -- RN67 (sempre um administrador ativo) e as permissões por perfil também são verificadas na API.
+--
+-- O banco (DB_NAME) já existe; este arquivo cria só os tipos, tabelas e índices que faltarem
+-- (IF NOT EXISTS) e roda a cada subida da API sem mexer no que já existe nem nos dados.
+-- Atenção: coluna nova ou alterada numa tabela que já existe não é aplicada por aqui.
 -- =============================================================================
 
 BEGIN;
@@ -19,32 +23,47 @@ BEGIN;
 -- -----------------------------------------------------------------------------
 -- Tipos enumerados
 -- -----------------------------------------------------------------------------
-CREATE TYPE categoria_objeto AS ENUM (            -- RN07
+DO $$ BEGIN
+    CREATE TYPE categoria_objeto AS ENUM (            -- RN07
     'CD', 'DVD/Blu-ray', 'Video game', 'Livro', 'Jogo de tabuleiro', 'Outros'
 );
+EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
+END $$;
 
-CREATE TYPE estado_conservacao AS ENUM (          -- RN08 (ordem do melhor para o pior)
+DO $$ BEGIN
+    CREATE TYPE estado_conservacao AS ENUM (          -- RN08 (ordem do melhor para o pior)
     'Novo', 'Ótimo', 'Bom', 'Regular', 'Danificado'
 );
+EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
+END $$;
 
-CREATE TYPE tipo_encerramento AS ENUM (           -- seção 8, D10
+DO $$ BEGIN
+    CREATE TYPE tipo_encerramento AS ENUM (           -- seção 8, D10
     'Devolvido', 'Não devolvido'
 );
+EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
+END $$;
 
-CREATE TYPE perfil_conta AS ENUM (                -- RN63
+DO $$ BEGIN
+    CREATE TYPE perfil_conta AS ENUM (                -- RN63
     'Administrador', 'Dono'
 );
+EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
+END $$;
 
 -- FORA DA ESPEC: permissões por perfil e por módulo, configuradas pelo administrador
 -- (substituem a lista de ações da RN68).
-CREATE TYPE modulo_permissao AS ENUM (
+DO $$ BEGIN
+    CREATE TYPE modulo_permissao AS ENUM (
     'objetos', 'contatos', 'emprestimos', 'pontos_facultativos'
 );
+EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
+END $$;
 
 -- -----------------------------------------------------------------------------
 -- Conta (administrador ou dono)
 -- -----------------------------------------------------------------------------
-CREATE TABLE conta (
+CREATE TABLE IF NOT EXISTS conta (
     id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     email                   text         NOT NULL,
     username                text         NOT NULL,                -- RN74; a entrada aceita e-mail ou username (RN75)
@@ -62,8 +81,8 @@ CREATE TABLE conta (
     CONSTRAINT conta_username_formato CHECK (username ~ '^[A-Za-z0-9._-]{3,30}$')
 );
 -- RN02: e-mail único. LACUNA (RN02): a espec não diz se maiúsculas contam; aqui não contam.
-CREATE UNIQUE INDEX conta_email_unico ON conta (lower(email));
-CREATE UNIQUE INDEX conta_username_unico ON conta (lower(username));   -- RN74: sem diferenciar maiúsculas
+CREATE UNIQUE INDEX IF NOT EXISTS conta_email_unico ON conta (lower(email));
+CREATE UNIQUE INDEX IF NOT EXISTS conta_username_unico ON conta (lower(username));   -- RN74: sem diferenciar maiúsculas
 
 -- -----------------------------------------------------------------------------
 -- Permissões por perfil e módulo — FORA DA ESPEC (pedido do dono; substitui RN68–RN70).
@@ -75,7 +94,7 @@ CREATE UNIQUE INDEX conta_username_unico ON conta (lower(username));   -- RN74: 
 --   exclusivo_dono: MARCADO = também vê (e opera, conforme as outras marcas) os dados das outras
 --     contas; DESMARCADO = só os dados da própria conta.
 -- -----------------------------------------------------------------------------
-CREATE TABLE permissao_perfil (
+CREATE TABLE IF NOT EXISTS permissao_perfil (
     perfil         perfil_conta     NOT NULL,
     modulo         modulo_permissao NOT NULL,
     cadastrar      boolean          NOT NULL DEFAULT true,
@@ -89,12 +108,13 @@ CREATE TABLE permissao_perfil (
 -- faz tudo em qualquer conta (RN72).
 INSERT INTO permissao_perfil (perfil, modulo, exclusivo_dono)
 SELECT p, m, p = 'Administrador'
-FROM unnest(enum_range(NULL::perfil_conta)) AS p, unnest(enum_range(NULL::modulo_permissao)) AS m;
+FROM unnest(enum_range(NULL::perfil_conta)) AS p, unnest(enum_range(NULL::modulo_permissao)) AS m
+ON CONFLICT (perfil, modulo) DO NOTHING;  -- não desfaz o que o administrador já marcou
 
 -- -----------------------------------------------------------------------------
 -- Objeto
 -- -----------------------------------------------------------------------------
-CREATE TABLE objeto (
+CREATE TABLE IF NOT EXISTS objeto (
     id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     conta_id           uuid               NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
     nome               text               NOT NULL,
@@ -106,12 +126,12 @@ CREATE TABLE objeto (
     CONSTRAINT objeto_nome_tamanho CHECK (char_length(btrim(nome)) BETWEEN 1 AND 100),
     CONSTRAINT objeto_id_conta_unico UNIQUE (id, conta_id)   -- alvo da FK composta do empréstimo (RN73)
 );
-CREATE INDEX objeto_conta_idx ON objeto (conta_id);
+CREATE INDEX IF NOT EXISTS objeto_conta_idx ON objeto (conta_id);
 
 -- -----------------------------------------------------------------------------
 -- Contato
 -- -----------------------------------------------------------------------------
-CREATE TABLE contato (
+CREATE TABLE IF NOT EXISTS contato (
     id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     conta_id    uuid NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
     nome        text NOT NULL,
@@ -123,12 +143,12 @@ CREATE TABLE contato (
     CONSTRAINT contato_obs_tamanho   CHECK (observacao IS NULL OR char_length(observacao) <= 500),
     CONSTRAINT contato_id_conta_unico UNIQUE (id, conta_id)  -- alvo da FK composta do empréstimo (RN73)
 );
-CREATE INDEX contato_conta_idx ON contato (conta_id);
+CREATE INDEX IF NOT EXISTS contato_conta_idx ON contato (conta_id);
 
 -- -----------------------------------------------------------------------------
 -- Empréstimo
 -- -----------------------------------------------------------------------------
-CREATE TABLE emprestimo (
+CREATE TABLE IF NOT EXISTS emprestimo (
     id                         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     conta_id                   uuid NOT NULL REFERENCES conta (id) ON DELETE CASCADE,    -- RN03, RN73
     objeto_id                  uuid NOT NULL,                                             -- FK composta abaixo
@@ -204,15 +224,15 @@ CREATE TABLE emprestimo (
     )
 );
 -- RN05: no máximo um empréstimo em aberto por objeto
-CREATE UNIQUE INDEX emprestimo_um_aberto_por_objeto ON emprestimo (objeto_id) WHERE encerramento IS NULL;
-CREATE INDEX emprestimo_objeto_idx  ON emprestimo (objeto_id, data_emprestimo DESC);   -- histórico (RN50), RN16
-CREATE INDEX emprestimo_contato_idx ON emprestimo (contato_id) WHERE contato_id IS NOT NULL;  -- RN11, RN20
-CREATE INDEX emprestimo_abertos_idx ON emprestimo (conta_id, data_limite) WHERE encerramento IS NULL;  -- painel (RN44), lista (RN43)
+CREATE UNIQUE INDEX IF NOT EXISTS emprestimo_um_aberto_por_objeto ON emprestimo (objeto_id) WHERE encerramento IS NULL;
+CREATE INDEX IF NOT EXISTS emprestimo_objeto_idx  ON emprestimo (objeto_id, data_emprestimo DESC);   -- histórico (RN50), RN16
+CREATE INDEX IF NOT EXISTS emprestimo_contato_idx ON emprestimo (contato_id) WHERE contato_id IS NOT NULL;  -- RN11, RN20
+CREATE INDEX IF NOT EXISTS emprestimo_abertos_idx ON emprestimo (conta_id, data_limite) WHERE encerramento IS NULL;  -- painel (RN44), lista (RN43)
 
 -- -----------------------------------------------------------------------------
 -- Renovação
 -- -----------------------------------------------------------------------------
-CREATE TABLE renovacao (
+CREATE TABLE IF NOT EXISTS renovacao (
     id                   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     emprestimo_id        uuid    NOT NULL REFERENCES emprestimo (id) ON DELETE CASCADE,  -- RN60: sai com o empréstimo
     data_renovacao       date    NOT NULL,                                                -- RN31
@@ -222,6 +242,46 @@ CREATE TABLE renovacao (
     CONSTRAINT ren_dias_minimo CHECK (dias_adicionais >= 1),                              -- RN30
     CONSTRAINT ren_nova_data   CHECK (data_limite_nova = data_limite_anterior + dias_adicionais)  -- RN30
 );
-CREATE INDEX renovacao_emprestimo_idx ON renovacao (emprestimo_id, data_renovacao);
+CREATE INDEX IF NOT EXISTS renovacao_emprestimo_idx ON renovacao (emprestimo_id, data_renovacao);
+
+-- -----------------------------------------------------------------------------
+-- Outras datas não úteis da conta (RN78): cadastradas pelo dono, além dos feriados
+-- nacionais e dos pontos facultativos marcados (RN57).
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS data_nao_util (
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    conta_id      uuid    NOT NULL REFERENCES conta (id) ON DELETE CASCADE,  -- RN03, RN72
+    data          date    NOT NULL,
+    nome          text    NOT NULL,                                          -- RN78: 1 a 60 caracteres
+    justificativa text,                                                      -- RN78: opcional, até 200
+    CONSTRAINT dnu_nome_tamanho CHECK (char_length(nome) BETWEEN 1 AND 60),
+    CONSTRAINT dnu_justificativa_tamanho CHECK (char_length(justificativa) <= 200)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS data_nao_util_unica ON data_nao_util (conta_id, data);   -- RN78: sem data repetida
+
+-- -----------------------------------------------------------------------------
+-- Ajustes do dono nos pontos facultativos (RN57): nome e justificativa (valem todo ano) e datas
+-- editadas para um ano (sem linha para o ano = datas calculadas pelo sistema, RN25).
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ponto_facultativo_ajuste (
+    conta_id      uuid NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
+    chave         text NOT NULL,
+    nome          text NOT NULL,
+    justificativa text,
+    PRIMARY KEY (conta_id, chave),
+    CONSTRAINT pfa_chave CHECK (chave IN ('carnaval', 'cinzas', 'corpus_christi')),
+    CONSTRAINT pfa_nome_tamanho CHECK (char_length(nome) BETWEEN 1 AND 60),
+    CONSTRAINT pfa_justificativa_tamanho CHECK (char_length(justificativa) <= 200)
+);
+
+CREATE TABLE IF NOT EXISTS ponto_facultativo_data (
+    conta_id uuid    NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
+    chave    text    NOT NULL,
+    ano      integer NOT NULL,
+    datas    date[]  NOT NULL,
+    PRIMARY KEY (conta_id, chave, ano),
+    CONSTRAINT pfd_chave CHECK (chave IN ('carnaval', 'cinzas', 'corpus_christi')),
+    CONSTRAINT pfd_datas CHECK (cardinality(datas) BETWEEN 1 AND 2)
+);
 
 COMMIT;

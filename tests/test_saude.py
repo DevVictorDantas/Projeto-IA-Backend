@@ -1,6 +1,7 @@
 """Endpoint /saude, sem depender de um banco real (a conexão é substituída)."""
 
 import psycopg2
+from psycopg2 import sql
 from fastapi.testclient import TestClient
 
 from app.db import get_conexao
@@ -63,3 +64,32 @@ def test_cors_recusa_outra_origem():
         "/auth/eu", headers={"Origin": "http://site-estranho.com", "Access-Control-Request-Method": "GET"}
     )
     assert "access-control-allow-origin" not in resposta.headers
+
+
+def test_schema_roda_de_novo_e_so_cria_o_que_falta(banco):
+    """A API aplica o schema.sql a cada subida: num banco em uso, cria só as tabelas que faltam."""
+    from db.criar_banco import criar_tabelas_que_faltam
+
+    with banco, banco.cursor() as cur:
+        cur.execute("UPDATE permissao_perfil SET excluir = false WHERE perfil = 'Dono' AND modulo = 'objetos'")
+        cur.execute("DROP TABLE ponto_facultativo_data")
+    assert criar_tabelas_que_faltam() == ["ponto_facultativo_data"]
+    assert criar_tabelas_que_faltam() == []  # nada a fazer na segunda vez
+    with banco, banco.cursor() as cur:
+        cur.execute("SELECT excluir FROM permissao_perfil WHERE perfil = 'Dono' AND modulo = 'objetos'")
+        assert cur.fetchone()["excluir"] is False  # o que o administrador marcou continua
+
+
+def test_apagar_todas_as_tabelas_e_subir_de_novo_recria_tudo(banco):
+    """O dono apaga as tabelas à mão (os tipos enumerados ficam no banco) e sobe a API de novo."""
+    from db.criar_banco import criar_tabelas_que_faltam
+
+    with banco, banco.cursor() as cur:
+        cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        todas = sorted(linha["tablename"] for linha in cur.fetchall())
+        for tabela in todas:
+            cur.execute(sql.SQL("DROP TABLE IF EXISTS {} CASCADE").format(sql.Identifier(tabela)))
+    assert criar_tabelas_que_faltam() == todas
+    with banco, banco.cursor() as cur:
+        cur.execute("SELECT count(*) AS n FROM permissao_perfil")
+        assert cur.fetchone()["n"] == 8  # 2 perfis x 4 módulos, no padrão

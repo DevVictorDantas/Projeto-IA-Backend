@@ -13,7 +13,7 @@ Este repositório tem a **API** (Python + FastAPI + PostgreSQL) e os documentos 
 
 ## Como rodar a API
 
-Requisitos: Python 3.14 e PostgreSQL (o usuário do banco precisa da permissão `CREATEDB`).
+Requisitos: Python 3.14 e PostgreSQL, com o banco do `.env` (`DB_NAME`) já criado. Para os testes, o usuário do banco precisa da permissão `CREATEDB`.
 
 ```bash
 python3 -m venv venv
@@ -23,7 +23,13 @@ cp .env.example .env      # preencha a senha do banco, o administrador inicial e
 uvicorn app.main:app --reload
 ```
 
-Ao subir, a API cria sozinha o banco, as tabelas e o primeiro administrador (definido no `.env`), se ainda não existirem. A documentação interativa fica em http://localhost:8000/docs.
+Ao subir, a API cria no banco as tabelas que faltarem e o primeiro administrador (definido no `.env`), se ainda não houver um. O que já existe, inclusive os dados, não é alterado: num banco vazio ela cria tudo; num banco em uso, só as tabelas novas. A documentação interativa fica em http://localhost:8000/docs.
+
+Só três rotas funcionam sem login: `POST /auth/entrar`, `POST /auth/criar-conta` (o visitante cria a própria conta, sempre com perfil Dono) e `GET /saude`. Todas as outras exigem o token (RN01); o teste `tests/test_rotas_protegidas.py` garante isso.
+
+### Recomeçar o banco do zero
+
+Apague as tabelas e os tipos do banco (por exemplo, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`) ou só as tabelas, e suba a API de novo: ela recria tudo a partir de `db/schema.sql`.
 
 Testes (criam e apagam um banco descartável `<DB_NAME>_teste`):
 

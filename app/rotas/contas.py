@@ -1,4 +1,6 @@
-"""HU18 — Gerenciar contas (só o perfil Administrador): RN02, RN63, RN64, RN66, RN67, RN74."""
+"""HU18 — Gerenciar contas (só o perfil Administrador): RN02, RN63, RN64, RN66, RN67, RN74.
+
+As validações e a gravação também servem ao "Criar conta" do visitante (RN77, em auth.py)."""
 
 import re
 from datetime import datetime
@@ -32,6 +34,7 @@ MSG_USERNAME_INVALIDO = (  # RN74
 )
 MSG_SENHA_CURTA = "A senha deve ter pelo menos 8 caracteres"  # RN02
 MSG_ULTIMO_ADMIN = "É preciso manter pelo menos um administrador ativo"  # RN67
+MSG_SENHAS_DIFERENTES = "As senhas não conferem"  # RN77 (criar conta)
 # LACUNA (RN02): a espec exige "e-mail válido" para a conta, mas só define o texto do erro para
 # o e-mail do contato (RN12, HU06). Usa-se o mesmo texto.
 MSG_EMAIL_INVALIDO = "E-mail inválido"
@@ -89,6 +92,37 @@ def _validar_perfil(perfil: str) -> None:
         raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_PERFIL_INVALIDO)
 
 
+def erros_dos_dados_da_conta(email: str, username: str, senha: str) -> list[str]:
+    """Todas as falhas de e-mail (RN02), nome de usuário (RN74) e senha (RN02), na ordem do formulário."""
+    erros = []
+    if not EMAIL_RE.match(email):
+        erros.append(MSG_EMAIL_INVALIDO)
+    if not USERNAME_RE.match(username):
+        erros.append(MSG_USERNAME_INVALIDO)
+    if len(senha) < SENHA_MINIMA:
+        erros.append(MSG_SENHA_CURTA)
+    elif not senha_cabe_no_bcrypt(senha):
+        erros.append(MSG_SENHA_LONGA)
+    return erros
+
+
+def gravar_conta(conexao: Conexao, email: str, username: str, senha: str, perfil: str) -> dict:
+    """Grava a conta já validada (ativa, RN66). E-mail ou usuário repetido vira 409 com a mensagem da espec."""
+    try:
+        with conexao.cursor() as cur:
+            cur.execute(
+                "INSERT INTO conta (email, username, senha_hash, perfil) VALUES (%s, %s, %s, %s)"
+                " RETURNING id, email, username, perfil, ativa, criado_em",
+                (email, username, gerar_hash_senha(senha), perfil),
+            )
+            return cur.fetchone()
+    except psycopg2.errors.UniqueViolation as erro:
+        # O índice único do banco é a garantia final, inclusive com dois cadastros ao mesmo tempo.
+        if erro.diag.constraint_name == "conta_username_unico":
+            raise _erro(status.HTTP_409_CONFLICT, MSG_USERNAME_USADO) from None
+        raise _erro(status.HTTP_409_CONFLICT, MSG_EMAIL_USADO) from None
+
+
 @router.get("", response_model=list[Conta])
 def listar(conexao: Annotated[Conexao, Depends(get_conexao)]) -> list[dict]:
     with conexao.cursor() as cur:
@@ -117,19 +151,7 @@ def cadastrar(dados: NovaConta, conexao: Annotated[Conexao, Depends(get_conexao)
         raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_USERNAME_INVALIDO)
     _validar_senha(dados.senha)
     _validar_perfil(dados.perfil)
-    try:
-        with conexao.cursor() as cur:
-            cur.execute(
-                "INSERT INTO conta (email, username, senha_hash, perfil) VALUES (%s, %s, %s, %s)"
-                " RETURNING id, email, username, perfil, ativa, criado_em",
-                (email, username, gerar_hash_senha(dados.senha), dados.perfil),
-            )
-            return cur.fetchone()
-    except psycopg2.errors.UniqueViolation as erro:
-        # O índice único do banco é a garantia final, inclusive com dois cadastros ao mesmo tempo.
-        if erro.diag.constraint_name == "conta_username_unico":
-            raise _erro(status.HTTP_409_CONFLICT, MSG_USERNAME_USADO) from None
-        raise _erro(status.HTTP_409_CONFLICT, MSG_EMAIL_USADO) from None
+    return gravar_conta(conexao, email, username, dados.senha, dados.perfil)
 
 
 @router.patch("/{conta_id}", response_model=Conta)

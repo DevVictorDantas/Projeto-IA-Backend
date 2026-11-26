@@ -1,13 +1,13 @@
-"""Cria o banco do Empresta Aí e as tabelas, se ainda não existirem.
+"""Cria as tabelas do Empresta Aí que faltarem no banco DB_NAME (que já precisa existir).
 
 Roda sozinho ao iniciar a API e também pode ser executado à mão, de dentro de backend/:
 
     python -m db.criar_banco
 
-1. Conecta no banco administrativo (DB_ADMIN_NAME, normalmente "postgres") e cria o banco do CONFIG se faltar.
-   O usuário do .env precisa da permissão CREATEDB.
-2. Conecta nesse banco e aplica db/schema.sql se as tabelas ainda não existirem.
-3. Cria o primeiro administrador (ADMIN_EMAIL, ADMIN_USERNAME, ADMIN_SENHA) se não houver
+1. Conecta no banco do CONFIG e aplica db/schema.sql, que cria só os tipos, tabelas e índices que
+   faltarem (IF NOT EXISTS): num banco vazio cria tudo; num banco já em uso, só as tabelas novas.
+   Nada que já existe é apagado ou alterado.
+2. Cria o primeiro administrador (ADMIN_EMAIL, ADMIN_USERNAME, ADMIN_SENHA) se não houver
    nenhuma conta de perfil Administrador (RN65).
 """
 
@@ -15,41 +15,29 @@ import logging
 import os
 from pathlib import Path
 
-from psycopg2 import sql
-
-from app.db import CONFIG, DB_ADMIN_NAME, conectar
+from app.db import CONFIG, conectar
 
 log = logging.getLogger("empresta_ai.banco")
 SCHEMA_SQL = Path(__file__).resolve().parent / "schema.sql"
 
 
-def criar_banco_se_faltar() -> bool:
-    """Cria o banco do CONFIG. Devolve True se criou, False se já existia."""
-    conexao = conectar(DB_ADMIN_NAME)
-    conexao.autocommit = True  # CREATE DATABASE não roda dentro de transação
-    try:
-        with conexao.cursor() as cur:
-            cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (CONFIG["database"],))
-            if cur.fetchone():
-                return False
-            cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(CONFIG["database"])))
-            return True
-    finally:
-        conexao.close()
+TABELAS_SQL = (
+    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+)
 
 
-def criar_tabelas_se_faltar() -> bool:
-    """Aplica schema.sql. Devolve True se criou, False se as tabelas já existiam."""
+def criar_tabelas_que_faltam() -> list[str]:
+    """Aplica schema.sql no banco do CONFIG, que já precisa existir. Cria só os tipos, tabelas
+    e índices que faltarem; o que já existe (e os dados) fica como está. Devolve as tabelas criadas."""
     conexao = conectar()
     conexao.autocommit = True  # o schema.sql controla a própria transação (BEGIN/COMMIT)
     try:
         with conexao.cursor() as cur:
-            cur.execute("SELECT to_regclass('public.conta') IS NOT NULL AS existe")
-            if cur.fetchone()["existe"]:
-                return False
-        with conexao.cursor() as cur:
+            cur.execute(TABELAS_SQL)
+            antes = {linha["tablename"] for linha in cur.fetchall()}
             cur.execute(SCHEMA_SQL.read_text(encoding="utf-8"))
-        return True
+            cur.execute(TABELAS_SQL)
+            return sorted({linha["tablename"] for linha in cur.fetchall()} - antes)
     finally:
         conexao.close()
 
@@ -86,10 +74,9 @@ def criar_admin_se_faltar() -> bool:
 
 
 def preparar_banco() -> None:
-    if criar_banco_se_faltar():
-        log.info("Banco %s criado", CONFIG["database"])
-    if criar_tabelas_se_faltar():
-        log.info("Tabelas criadas a partir de %s", SCHEMA_SQL.name)
+    criadas = criar_tabelas_que_faltam()
+    if criadas:
+        log.info("Tabelas criadas a partir de %s: %s", SCHEMA_SQL.name, ", ".join(criadas))
     if criar_admin_se_faltar():
         log.info("Administrador inicial criado (RN65)")
 

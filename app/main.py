@@ -23,7 +23,7 @@ log = logging.getLogger("empresta_ai")
 
 @asynccontextmanager
 async def ciclo_de_vida(_: FastAPI):
-    # Cria o banco e as tabelas se faltarem. Se o PostgreSQL estiver fora do ar, a API sobe
+    # Cria as tabelas que faltarem (o banco DB_NAME já precisa existir). Se o PostgreSQL estiver fora do ar, a API sobe
     # mesmo assim e responde 503 até o banco voltar.
     try:
         preparar_banco()

@@ -227,3 +227,28 @@ def validar_nao_devolucao(data_prevista: Any, motivo: Any, data_emprestimo: date
     elif len(m) > TAMANHO_TEXTO_LIVRE:
         erros.append("O motivo deve ter até 500 caracteres")  # LACUNA: mensagem não definida
     return erros
+
+
+# ---------- RN78 — outras datas não úteis da conta ----------
+
+TAMANHO_NOME_DATA = 60  # RN78
+TAMANHO_JUSTIFICATIVA_DATA = 200  # RN78
+
+
+def validar_data_nao_util(data: Any, nome: Any, justificativa: Any) -> list[str]:
+    """RN78 — data e nome obrigatórios; justificativa opcional. Todos os erros de uma vez."""
+    erros = [] if ler_data(data) else ["Informe a data"]
+    return erros + validar_nome_justificativa(nome, justificativa)
+
+
+def validar_nome_justificativa(nome: Any, justificativa: Any) -> list[str]:
+    """RN57/RN78 — nome do feriado obrigatório (até 60) e justificativa opcional (até 200)."""
+    erros = []
+    nome_limpo = texto(nome)
+    if not nome_limpo:
+        erros.append("Informe o nome do feriado")
+    elif len(nome_limpo) > TAMANHO_NOME_DATA:
+        erros.append("O nome do feriado deve ter até 60 caracteres")
+    if len(texto(justificativa)) > TAMANHO_JUSTIFICATIVA_DATA:
+        erros.append("A justificativa deve ter até 200 caracteres")
+    return erros

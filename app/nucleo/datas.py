@@ -4,7 +4,8 @@ Portado do bloco <script id="nucleo"> do protótipo (index.html). Toda função 
 (ou o instante atual) como parâmetro e nunca lê o relógio (espec, seção 10 — Testabilidade).
 """
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from functools import lru_cache
@@ -15,11 +16,16 @@ FUSO_BRASILIA = ZoneInfo("America/Sao_Paulo")  # RN22
 
 @dataclass(frozen=True)
 class PontosFacultativos:
-    """Quais pontos facultativos o dono marcou como dia não útil (RN57)."""
+    """Quais pontos facultativos o dono marcou como dia não útil (RN57) e as outras datas
+    não úteis que ele cadastrou (RN78)."""
 
     carnaval: bool = True
     cinzas: bool = False
     corpus_christi: bool = True
+    outras_datas: frozenset[date] = frozenset()  # RN78
+    # RN57: datas de um ponto editadas pelo dono para um ano, (chave, ano) → datas. Valem só naquele
+    # ano; nos outros, as datas do ponto continuam calculadas.
+    datas_editadas: Mapping[tuple[str, int], tuple[date, ...]] = field(default_factory=dict)
 
 
 CONF_SUGERIDA = PontosFacultativos()  # RN58
@@ -119,18 +125,22 @@ def pontos_facultativos(ano: int) -> dict[str, tuple[date, ...]]:
     }
 
 
+def datas_do_ponto(chave: str, ano: int, conf: PontosFacultativos) -> tuple[date, ...]:
+    """RN57 — datas de um ponto facultativo no ano: as editadas pelo dono, ou as calculadas."""
+    return conf.datas_editadas.get((chave, ano), pontos_facultativos(ano)[chave])
+
+
 def eh_dia_util(d: date, conf: PontosFacultativos) -> bool:
-    """RN25 — segunda a sexta, exceto feriados nacionais e pontos facultativos marcados."""
+    """RN25 — segunda a sexta, exceto feriados nacionais, pontos facultativos marcados (RN57)
+    e outras datas não úteis cadastradas (RN78)."""
     if d.weekday() >= 5:  # sábado ou domingo
         return False
     if d in feriados_nacionais(d.year):  # feriado nacional nunca é desmarcável (RN57)
         return False
-    pf = pontos_facultativos(d.year)
-    if conf.carnaval and d in pf["carnaval"]:
-        return False
-    if conf.cinzas and d in pf["cinzas"]:
-        return False
-    if conf.corpus_christi and d in pf["corpus_christi"]:
+    for chave, marcado in (("carnaval", conf.carnaval), ("cinzas", conf.cinzas), ("corpus_christi", conf.corpus_christi)):
+        if marcado and d in datas_do_ponto(chave, d.year, conf):
+            return False
+    if d in conf.outras_datas:  # RN78
         return False
     return True
 

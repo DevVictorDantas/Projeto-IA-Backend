@@ -43,9 +43,9 @@ def _banco_sessao():
         cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(nome)))
     db.CONFIG["database"] = nome
     try:
-        from db.criar_banco import criar_tabelas_se_faltar
+        from db.criar_banco import criar_tabelas_que_faltam
 
-        criar_tabelas_se_faltar()
+        criar_tabelas_que_faltam()
         yield nome
     finally:
         db.CONFIG["database"] = original

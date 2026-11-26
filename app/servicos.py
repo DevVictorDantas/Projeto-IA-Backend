@@ -40,7 +40,7 @@ def recusar_se(erros: list[str], status_code: int = 422) -> None:
         raise ErroRegra(erros, status_code)
 
 
-# ---------- pontos facultativos por conta (RN57) ----------
+# ---------- pontos facultativos (RN57) e outras datas não úteis (RN78) por conta ----------
 
 
 def confs_das_contas(cur, conta_ids: Iterable[UUID]) -> dict[UUID, PontosFacultativos]:
@@ -51,13 +51,24 @@ def confs_das_contas(cur, conta_ids: Iterable[UUID]) -> dict[UUID, PontosFaculta
         "SELECT id, carnaval_nao_util, cinzas_nao_util, corpus_christi_nao_util FROM conta WHERE id = ANY(%s)",
         (ids,),
     )
+    contas = cur.fetchall()
+    cur.execute("SELECT conta_id, data FROM data_nao_util WHERE conta_id = ANY(%s)", (ids,))  # RN78
+    outras: dict[UUID, set] = {}
+    for linha in cur.fetchall():
+        outras.setdefault(linha["conta_id"], set()).add(linha["data"])
+    cur.execute("SELECT conta_id, chave, ano, datas FROM ponto_facultativo_data WHERE conta_id = ANY(%s)", (ids,))
+    editadas: dict[UUID, dict] = {}  # RN57: datas de ponto editadas para um ano
+    for linha in cur.fetchall():
+        editadas.setdefault(linha["conta_id"], {})[(linha["chave"], linha["ano"])] = tuple(linha["datas"])
     return {
         linha["id"]: PontosFacultativos(
             carnaval=linha["carnaval_nao_util"],
             cinzas=linha["cinzas_nao_util"],
             corpus_christi=linha["corpus_christi_nao_util"],
+            outras_datas=frozenset(outras.get(linha["id"], ())),
+            datas_editadas=editadas.get(linha["id"], {}),
         )
-        for linha in cur.fetchall()
+        for linha in contas
     }
 
 

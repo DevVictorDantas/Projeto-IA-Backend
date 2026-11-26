@@ -1,16 +1,19 @@
-"""HU16 — Escolher os pontos facultativos (RN57 a RN59)."""
+"""HU16 — Escolher os pontos facultativos (RN57 a RN59) e cadastrar outras datas não úteis (RN78)."""
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
+from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, status
+from psycopg2 import errors
 from psycopg2.extensions import connection as Conexao
 from pydantic import BaseModel, ConfigDict
 
 from app.db import get_conexao
 from app.nucleo.datas import fmt, hoje_brasilia, pontos_facultativos
+from app.nucleo.validacoes import ler_data, texto, validar_data_nao_util, validar_nome_justificativa
 from app.seguranca import Acesso, exigir_permissao
-from app.servicos import momento_atual
+from app.servicos import ErroRegra, momento_atual, recusar_se
 
 router = APIRouter(prefix="/configuracoes", tags=["configurações"])
 
@@ -30,20 +33,33 @@ class PontosEscolhidos(BaseModel):
     corpus_christi: bool
 
 
-def _resposta(linha: dict, ano: int) -> dict:
-    datas = pontos_facultativos(ano)
-    return {
-        "ano": ano,
-        "pontos": [
+def _resposta(cur, conta_id: UUID, ano: int) -> dict:
+    """Pontos da conta no ano: marcado ou não (RN57), nome e justificativa do dono e as datas do ano
+    (as editadas pelo dono para esse ano ou, sem edição, as calculadas, RN25). Tudo é da conta:
+    o ajuste de um dono não muda o de outro (RN03)."""
+    cur.execute(SQL_LER, (conta_id,))
+    marcas = cur.fetchone()
+    cur.execute("SELECT chave, nome, justificativa FROM ponto_facultativo_ajuste WHERE conta_id = %s", (conta_id,))
+    ajustes = {linha["chave"]: linha for linha in cur.fetchall()}
+    cur.execute("SELECT chave, datas FROM ponto_facultativo_data WHERE conta_id = %s AND ano = %s", (conta_id, ano))
+    editadas = {linha["chave"]: linha["datas"] for linha in cur.fetchall()}
+    calculadas = pontos_facultativos(ano)
+    pontos = []
+    for chave, rotulo in ROTULOS.items():
+        ajuste = ajustes.get(chave, {})
+        pontos.append(
             {
                 "chave": chave,
                 "rotulo": rotulo,
-                "nao_util": linha[f"{chave}_nao_util"],
-                "datas": [fmt(d) for d in datas[chave]],  # calculadas para o ano (RN25)
+                "nome": ajuste.get("nome") or rotulo,
+                "justificativa": ajuste.get("justificativa"),
+                "nao_util": marcas[f"{chave}_nao_util"],
+                "datas": [fmt(d) for d in editadas.get(chave, calculadas[chave])],
+                "datas_calculadas": [fmt(d) for d in calculadas[chave]],
+                "datas_editadas": chave in editadas,
             }
-            for chave, rotulo in ROTULOS.items()
-        ],
-    }
+        )
+    return {"ano": ano, "pontos": pontos}
 
 
 SQL_LER = (
@@ -59,8 +75,7 @@ def ler(
 ) -> dict:
     """Escolha da conta (a própria ou a escolhida com ?conta=). Conta nova: sugestão da RN58."""
     with conexao.cursor() as cur:
-        cur.execute(SQL_LER, (acesso.conta_alvo,))
-        return _resposta(cur.fetchone(), hoje_brasilia(agora).year)
+        return _resposta(cur, acesso.conta_alvo, hoje_brasilia(agora).year)
 
 
 @router.put("/pontos-facultativos")
@@ -78,5 +93,173 @@ def salvar(
             "UPDATE conta SET carnaval_nao_util = %s, cinzas_nao_util = %s, corpus_christi_nao_util = %s WHERE id = %s",
             (escolha.carnaval, escolha.cinzas, escolha.corpus_christi, acesso.conta_alvo),
         )
-        cur.execute(SQL_LER, (acesso.conta_alvo,))
-        return _resposta(cur.fetchone(), hoje_brasilia(agora).year)
+        return _resposta(cur, acesso.conta_alvo, hoje_brasilia(agora).year)
+
+
+class AjustePonto(BaseModel):
+    nome: Any = None
+    justificativa: Any = None
+    datas: Any = None  # lista de "AAAA-MM-DD"
+
+
+MSG_PONTO_NAO_ENCONTRADO = "Ponto facultativo não encontrado"  # LACUNA: chave desconhecida
+
+
+def _erros_datas_ponto(valores: Any, ano: int, maximo: int) -> tuple[list[str], list]:
+    """RN57 — datas editadas de um ponto: ao menos uma, todas do ano mostrado, no máximo as do ponto.
+    LACUNA: mensagens de ano e quantidade não definidas na espec."""
+    lista = [v for v in (valores if isinstance(valores, list) else []) if texto(v)]
+    lidas = [ler_data(v) for v in lista]
+    if not lidas or None in lidas:
+        return ["Informe a data"], []
+    datas = sorted(set(lidas))
+    erros = []
+    if any(d.year != ano for d in datas):
+        erros.append(f"A data deve ser de {ano}")
+    if len(datas) > maximo:
+        erros.append(f"Informe no máximo {maximo} data" + ("s" if maximo > 1 else ""))
+    return erros, datas
+
+
+@router.put("/pontos-facultativos/{chave}")
+def ajustar_ponto(
+    chave: str,
+    dados: AjustePonto,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("pontos_facultativos", "editar"))],
+    conexao: Annotated[Conexao, Depends(get_conexao)],
+    agora: Annotated[datetime, Depends(momento_atual)],
+) -> dict:
+    """RN57 — o dono edita nome, justificativa e datas de um ponto facultativo da própria conta.
+    Nome e justificativa valem todo ano; as datas valem só no ano atual (nos outros, continuam
+    calculadas). Datas iguais às calculadas desfazem a edição do ano. Vale na hora para os
+    empréstimos em aberto (RN59)."""
+    if chave not in ROTULOS:
+        raise ErroRegra(MSG_PONTO_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
+    ano = hoje_brasilia(agora).year
+    calculadas = pontos_facultativos(ano)[chave]
+    erros_datas, datas = _erros_datas_ponto(dados.datas, ano, len(calculadas))
+    recusar_se(validar_nome_justificativa(dados.nome, dados.justificativa) + erros_datas)
+    nome, justificativa = texto(dados.nome), texto(dados.justificativa) or None
+    conta_id = acesso.conta_alvo
+    with conexao.cursor() as cur:
+        if nome == ROTULOS[chave] and justificativa is None:
+            cur.execute("DELETE FROM ponto_facultativo_ajuste WHERE conta_id = %s AND chave = %s", (conta_id, chave))
+        else:
+            cur.execute(
+                "INSERT INTO ponto_facultativo_ajuste (conta_id, chave, nome, justificativa) VALUES (%s, %s, %s, %s)"
+                " ON CONFLICT (conta_id, chave) DO UPDATE SET nome = EXCLUDED.nome,"
+                " justificativa = EXCLUDED.justificativa",
+                (conta_id, chave, nome, justificativa),
+            )
+        if tuple(datas) == calculadas:
+            cur.execute(
+                "DELETE FROM ponto_facultativo_data WHERE conta_id = %s AND chave = %s AND ano = %s",
+                (conta_id, chave, ano),
+            )
+        else:
+            cur.execute(
+                "INSERT INTO ponto_facultativo_data (conta_id, chave, ano, datas) VALUES (%s, %s, %s, %s)"
+                " ON CONFLICT (conta_id, chave, ano) DO UPDATE SET datas = EXCLUDED.datas",
+                (conta_id, chave, ano, datas),
+            )
+        return _resposta(cur, conta_id, ano)
+
+
+# ---------- RN78 — outras datas não úteis ----------
+# Mesmo módulo de permissões dos pontos facultativos: consultar, cadastrar, editar e excluir.
+
+MSG_DATA_REPETIDA = "Essa data já está cadastrada"  # RN78
+MSG_DATA_NAO_ENCONTRADA = "Data não encontrada"  # LACUNA: outra conta = inexistente (RN03)
+MSG_SEM_DATAS = "Nenhuma data cadastrada"  # RN78
+
+class DadosDataNaoUtil(BaseModel):
+    data: Any = None
+    nome: Any = None
+    justificativa: Any = None
+
+
+def _data_saida(linha: dict) -> dict:
+    return {**linha, "data": linha["data"].isoformat()}
+
+
+def _valores(dados: DadosDataNaoUtil) -> tuple:
+    recusar_se(validar_data_nao_util(dados.data, dados.nome, dados.justificativa))
+    return ler_data(dados.data), texto(dados.nome), texto(dados.justificativa) or None
+
+
+def _gravar(cur, comando: str, params: tuple) -> dict:
+    """INSERT/UPDATE ... RETURNING; a data repetida na conta vira 409 (índice data_nao_util_unica)."""
+    try:
+        cur.execute(comando, params)
+    except errors.UniqueViolation:  # a requisição inteira é desfeita (get_conexao)
+        raise ErroRegra(MSG_DATA_REPETIDA, status.HTTP_409_CONFLICT) from None
+    return _data_saida(cur.fetchone())
+
+
+def _buscar_data(cur, data_id: UUID, acesso: Acesso) -> dict:
+    cur.execute("SELECT id, conta_id, data, nome, justificativa FROM data_nao_util WHERE id = %s", (data_id,))
+    linha = cur.fetchone()
+    if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
+        raise ErroRegra(MSG_DATA_NAO_ENCONTRADA, status.HTTP_404_NOT_FOUND)
+    return linha
+
+
+@router.get("/datas-nao-uteis")
+def listar_datas(
+    acesso: Annotated[Acesso, Depends(exigir_permissao("pontos_facultativos", "consultar"))],
+    conexao: Annotated[Conexao, Depends(get_conexao)],
+) -> dict:
+    """Datas da conta (a própria ou a escolhida com ?conta=), da mais antiga para a mais nova."""
+    with conexao.cursor() as cur:
+        cur.execute(
+            "SELECT id, conta_id, data, nome, justificativa FROM data_nao_util WHERE conta_id = %s ORDER BY data",
+            (acesso.conta_alvo,),
+        )
+        itens = [_data_saida(linha) for linha in cur.fetchall()]
+    return {"itens": itens, "mensagem": None if itens else MSG_SEM_DATAS}
+
+
+@router.post("/datas-nao-uteis", status_code=status.HTTP_201_CREATED)
+def cadastrar_data(
+    dados: DadosDataNaoUtil,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("pontos_facultativos", "cadastrar"))],
+    conexao: Annotated[Conexao, Depends(get_conexao)],
+) -> dict:
+    """RN78 — vale na hora para os empréstimos em aberto (RN59)."""
+    data, nome, justificativa = _valores(dados)
+    with conexao.cursor() as cur:
+        return _gravar(
+            cur,
+            "INSERT INTO data_nao_util (conta_id, data, nome, justificativa) VALUES (%s, %s, %s, %s)"
+            " RETURNING id, conta_id, data, nome, justificativa",
+            (acesso.conta_alvo, data, nome, justificativa),
+        )
+
+
+@router.put("/datas-nao-uteis/{data_id}")
+def editar_data(
+    data_id: UUID,
+    dados: DadosDataNaoUtil,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("pontos_facultativos", "editar"))],
+    conexao: Annotated[Conexao, Depends(get_conexao)],
+) -> dict:
+    with conexao.cursor() as cur:
+        _buscar_data(cur, data_id, acesso)
+        data, nome, justificativa = _valores(dados)
+        return _gravar(
+            cur,
+            "UPDATE data_nao_util SET data = %s, nome = %s, justificativa = %s WHERE id = %s"
+            " RETURNING id, conta_id, data, nome, justificativa",
+            (data, nome, justificativa, data_id),
+        )
+
+
+@router.delete("/datas-nao-uteis/{data_id}", status_code=status.HTTP_204_NO_CONTENT)
+def excluir_data(
+    data_id: UUID,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("pontos_facultativos", "excluir"))],
+    conexao: Annotated[Conexao, Depends(get_conexao)],
+) -> None:
+    with conexao.cursor() as cur:
+        _buscar_data(cur, data_id, acesso)
+        cur.execute("DELETE FROM data_nao_util WHERE id = %s", (data_id,))
