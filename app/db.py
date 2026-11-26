@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import psycopg2
-from psycopg2.extensions import connection as Conexao
+from psycopg2.extensions import connection as Conexao, parse_dsn
 from psycopg2.extras import RealDictCursor, register_uuid
 
 from dotenv import load_dotenv
@@ -16,16 +16,37 @@ register_uuid()
 # Carrega backend/.env sem sobrescrever variáveis já definidas no ambiente.
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-# Parâmetros de conexão com o PostgreSQL, repassados direto ao psycopg2.connect(**CONFIG).
-CONFIG = {
-    "host": os.getenv("DB_HOST"),
-    "database": os.getenv("DB_NAME"),
-    "user": os.getenv("DB_USER"),
-    "password": os.getenv("DB_PASSWORD"),
-    "port": os.getenv("DB_PORT"),
-    # bancos gerenciados exigem SSL ("require"); localmente "prefer" funciona sem.
-    "sslmode": os.getenv("DB_SSLMODE", "prefer"),
-}
+
+def ler_config(ambiente=os.environ) -> dict:
+    """Parâmetros de conexão com o PostgreSQL, repassados ao psycopg2.connect(**CONFIG).
+
+    Em produção (Neon + Render), DATABASE_URL traz tudo num endereço só
+    (postgresql://usuario:senha@host/banco?sslmode=require) e tem prioridade.
+    Localmente, valem DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME e DB_SSLMODE.
+    """
+    url = ambiente.get("DATABASE_URL", "").strip()
+    if url:
+        partes = parse_dsn(url)
+        return {
+            "host": partes.get("host"),
+            "database": partes.get("dbname"),
+            "user": partes.get("user"),
+            "password": partes.get("password"),
+            "port": partes.get("port"),
+            "sslmode": partes.get("sslmode", "require"),  # bancos na nuvem exigem SSL
+        }
+    return {
+        "host": ambiente.get("DB_HOST"),
+        "database": ambiente.get("DB_NAME"),
+        "user": ambiente.get("DB_USER"),
+        "password": ambiente.get("DB_PASSWORD"),
+        "port": ambiente.get("DB_PORT"),
+        # bancos gerenciados exigem SSL ("require"); localmente "prefer" funciona sem.
+        "sslmode": ambiente.get("DB_SSLMODE", "prefer"),
+    }
+
+
+CONFIG = ler_config()
 
 # Banco usado só para conectar e criar o CONFIG["database"] (padrão do PostgreSQL).
 DB_ADMIN_NAME = os.getenv("DB_ADMIN_NAME", "postgres")

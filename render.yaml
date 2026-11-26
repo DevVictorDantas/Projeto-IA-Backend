@@ -1,0 +1,39 @@
+# Render Blueprint da API do Empresta Aí (https://render.com/docs/blueprint-spec).
+# No Render: New > Blueprint > este repositório. Os valores com "sync: false" são pedidos
+# na criação (ficam só no painel do Render, nunca no Git).
+services:
+  - type: web
+    name: empresta-ai-api
+    runtime: python
+    plan: free
+    region: virginia            # perto do Neon em AWS us-east-1 (N. Virginia)
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    # Sem --reload em produção; o Render informa a porta em $PORT.
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /saude     # 200 só se a API e o banco responderem
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.14.4
+      # Endereço de conexão do Neon (Connection string, SEM pooling: o host não pode ter "-pooler")
+      - key: DATABASE_URL
+        sync: false
+      # Gerada pelo Render (aleatória, com mais de 32 caracteres)
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRA_MINUTOS
+        value: "60"
+      # Primeiro administrador, criado na primeira subida (RN65); senha forte, de 8 a 72 caracteres
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_SENHA
+        sync: false
+      # Endereço do frontend na Vercel, sem barra no fim (ex.: https://empresta-ai.vercel.app)
+      - key: FRONTEND_ORIGENS
+        sync: false
+      # Sem /docs, /redoc e /openapi.json em produção
+      - key: API_DOCS
+        value: "0"

@@ -32,7 +32,17 @@ async def ciclo_de_vida(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Empresta Aí API", version="0.1.0", lifespan=ciclo_de_vida)
+# Documentação interativa (/docs, /redoc, /openapi.json): ligada por padrão; em produção,
+# API_DOCS=0 desliga, para não expor a lista de rotas.
+DOCS_LIGADA = os.getenv("API_DOCS", "1").strip().lower() not in ("0", "false", "nao", "não")
+app = FastAPI(
+    title="Empresta Aí API",
+    version="0.1.0",
+    lifespan=ciclo_de_vida,
+    docs_url="/docs" if DOCS_LIGADA else None,
+    redoc_url="/redoc" if DOCS_LIGADA else None,
+    openapi_url="/openapi.json" if DOCS_LIGADA else None,
+)
 
 @app.middleware("http")
 async def renovar_sessao(request: Request, call_next):
