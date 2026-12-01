@@ -13,7 +13,7 @@ from typing import Any
 
 from app.nucleo.datas import Situacao, fmt
 
-CATEGORIAS = ("CD", "DVD/Blu-ray", "Video game", "Livro", "Jogo de tabuleiro", "Outros")  # RN07
+CATEGORIAS = ("CD", "DVD/Blu-ray", "Video game", "Livro", "Jogo de tabuleiro", "Ferramentas", "Outros")  # RN07
 ESTADOS = ("Novo", "Ótimo", "Bom", "Regular", "Danificado")  # RN08
 TAMANHO_TEXTO_LIVRE = 500  # RN21, RN37, RN39, seção 8
 RE_EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -69,7 +69,7 @@ def inteiro_minimo_1(valor: Any) -> int | None:
 # ---------- HU02, HU04 — objeto ----------
 
 
-def validar_objeto(nome: Any, categoria: Any, estado_conservacao: Any) -> list[str]:
+def validar_objeto(nome: Any, categoria: Any, estado_conservacao: Any, observacao: Any = None) -> list[str]:
     erros = []
     n = texto(nome)
     if not n:
@@ -80,6 +80,8 @@ def validar_objeto(nome: Any, categoria: Any, estado_conservacao: Any) -> list[s
         erros.append("Informe a categoria")  # LACUNA (RN07): mensagem não definida
     if estado_conservacao not in ESTADOS:
         erros.append("Informe o estado de conservação")  # RN08
+    if len(texto(observacao)) > TAMANHO_TEXTO_LIVRE:
+        erros.append("A observação deve ter até 500 caracteres")  # observação do objeto (detalhes técnicos)
     return erros
 
 
@@ -235,9 +237,21 @@ TAMANHO_NOME_DATA = 60  # RN78
 TAMANHO_JUSTIFICATIVA_DATA = 200  # RN78
 
 
-def validar_data_nao_util(data: Any, nome: Any, justificativa: Any) -> list[str]:
-    """RN78 — data e nome obrigatórios; justificativa opcional. Todos os erros de uma vez."""
-    erros = [] if ler_data(data) else ["Informe a data"]
+DIAS_MAXIMOS_PERIODO = 60
+
+
+def validar_data_nao_util(data: Any, nome: Any, justificativa: Any, data_fim: Any = None) -> list[str]:
+    """RN78 — data (inicial) e nome obrigatórios; data final e justificativa opcionais. Todos os erros de uma vez."""
+    inicio = ler_data(data)
+    erros = [] if inicio else ["Informe a data"]
+    if data_fim not in (None, ""):
+        fim = ler_data(data_fim)
+        if fim is None:
+            erros.append("Data final inválida")
+        elif inicio and fim < inicio:
+            erros.append("A data final não pode ser anterior à data inicial")
+        elif inicio and (fim - inicio).days + 1 > DIAS_MAXIMOS_PERIODO:
+            erros.append("O período deve ter no máximo 60 dias")
     return erros + validar_nome_justificativa(nome, justificativa)
 
 

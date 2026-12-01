@@ -25,7 +25,7 @@ uvicorn app.main:app --reload
 
 Ao subir, a API cria no banco as tabelas que faltarem e o primeiro administrador (definido no `.env`), se ainda não houver um. O que já existe, inclusive os dados, não é alterado: num banco vazio ela cria tudo; num banco em uso, só as tabelas novas. A documentação interativa fica em http://localhost:8000/docs.
 
-Só três rotas funcionam sem login: `POST /auth/entrar`, `POST /auth/criar-conta` (o visitante cria a própria conta, sempre com perfil Dono) e `GET /saude`. Todas as outras exigem o token (RN01); o teste `tests/test_rotas_protegidas.py` garante isso.
+Só três rotas funcionam sem login: `POST /auth/entrar`, `POST /auth/criar-conta` (o visitante cria a própria conta, como dono — perfil Dono — ou como quem pegou emprestado — perfil Contato) e `GET /saude`. Todas as outras exigem o token (RN01); o teste `tests/test_rotas_protegidas.py` garante isso.
 
 ### Recomeçar o banco do zero
 
@@ -67,7 +67,8 @@ O banco fica no **Neon**, a API no **Render** e o frontend na **Vercel** (README
    - `uvicorn app.main:app --host 0.0.0.0 --port $PORT`;
    - verificação de saúde em `/saude`;
    - `JWT_SECRET` gerado pelo Render;
-   - documentação desligada (`API_DOCS=0`).
+   - documentação desligada (`API_DOCS=0`);
+   - `API_ATRAS_DE_PROXY=1`: o IP do visitante vem do proxy do Render (limite de tentativas de código de convite).
 2. Preencha as variáveis pedidas:
    - `DATABASE_URL`: a connection string do Neon (passo 1).
    - `ADMIN_EMAIL`, `ADMIN_USERNAME`, `ADMIN_SENHA`: o primeiro administrador. Use uma senha forte, de 8 a 72 caracteres, diferente da de desenvolvimento.

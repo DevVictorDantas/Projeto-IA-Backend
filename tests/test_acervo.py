@@ -337,3 +337,11 @@ def test_excluir_desmarcado_para_o_dono_mas_nao_para_o_admin(dono, criar_conta):
     assert erro(dono.delete(f"/objetos/{abbey}"), 403) == "Você não tem permissão para esta ação"
     assert len(dono.get("/objetos").json()["itens"]) == 1  # continua cadastrado
     assert admin.delete(f"/objetos/{abbey}?conta={dono.conta_id}").status_code == 204
+
+
+def test_categoria_ferramentas(dono):
+    """RN07 — Ferramentas entra na lista, antes de Outros."""
+    novo_objeto(dono, "Furadeira", categoria="Ferramentas")
+    lista = dono.get("/objetos?categoria=Ferramentas").json()
+    assert [o["nome"] for o in lista["itens"]] == ["Furadeira"]
+    assert lista["categorias"] == ["CD", "DVD/Blu-ray", "Video game", "Livro", "Jogo de tabuleiro", "Ferramentas", "Outros"]

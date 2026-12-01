@@ -92,4 +92,4 @@ def test_apagar_todas_as_tabelas_e_subir_de_novo_recria_tudo(banco):
     assert criar_tabelas_que_faltam() == todas
     with banco, banco.cursor() as cur:
         cur.execute("SELECT count(*) AS n FROM permissao_perfil")
-        assert cur.fetchone()["n"] == 8  # 2 perfis x 4 módulos, no padrão
+        assert cur.fetchone()["n"] == 15  # 3 perfis x 5 módulos, no padrão

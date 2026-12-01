@@ -6,12 +6,14 @@ from typing import Annotated, Any
 from uuid import UUID
 
 import psycopg2
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from psycopg2 import sql
 from psycopg2.extensions import connection as Conexao
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.db import get_conexao
+from app.nucleo.imagens import TAMANHO_MAXIMO_FOTO, tratar_foto
 from app.nucleo.datas import (
     DatasEmprestimo,
     PontosFacultativos,
@@ -69,9 +71,17 @@ Agora = Annotated[datetime, Depends(momento_atual)]
 Banco = Annotated[Conexao, Depends(get_conexao)]
 
 SQL_EMPRESTIMOS = """
-    SELECT e.*, o.nome AS objeto_nome, c.nome AS contato_nome
+    SELECT e.*, o.nome AS objeto_nome, o.categoria AS objeto_categoria, o.observacao AS objeto_observacao,
+           fo.atualizada_em AS foto_atualizada_em, c.nome AS contato_nome,
+           av.data_devolucao AS aviso_data, av.comentario AS aviso_comentario, av.informado_em AS aviso_informado_em,
+           av.recusado_em AS aviso_recusado_em, ai.username AS aviso_username,
+           fd.emprestimo_id IS NOT NULL AS tem_foto_devolucao
     FROM emprestimo e
     JOIN objeto o ON o.id = e.objeto_id
+    LEFT JOIN objeto_foto fo ON fo.objeto_id = o.id
+    LEFT JOIN aviso_devolucao av ON av.emprestimo_id = e.id
+    LEFT JOIN conta ai ON ai.id = av.informado_por
+    LEFT JOIN emprestimo_foto_devolucao fd ON fd.emprestimo_id = e.id
     LEFT JOIN contato c ON c.id = e.contato_id
     WHERE {filtro}
 """
@@ -103,6 +113,28 @@ class Devolucao(BaseModel):
     justificativa: Any = None
 
 
+async def _entrada_devolucao(request: Request) -> tuple[Devolucao, bytes | None]:
+    """Corpo da devolução: JSON (como sempre) ou multipart com os mesmos campos e a foto opcional
+    da devolução (amigo que não usa o sistema). Formato errado vira 422 "Dados inválidos"."""
+    foto = None
+    if request.headers.get("content-type", "").startswith("multipart/form-data"):
+        form = await request.form()
+        arquivo = form.get("foto")
+        if arquivo is not None and not isinstance(arquivo, str):
+            foto = await arquivo.read(TAMANHO_MAXIMO_FOTO + 1)  # lê só o necessário para recusar
+        dados: Any = {campo: form.get(campo) for campo in ("data_devolucao", "estado_conservacao_retorno", "justificativa")}
+        dados["solicitada_pelo_dono"] = str(form.get("solicitada_pelo_dono") or "").lower() in ("true", "1", "on", "sim")
+    else:
+        try:
+            dados = await request.json()
+        except ValueError:
+            dados = None
+    try:
+        return Devolucao.model_validate(dados), foto
+    except ValidationError as erro:
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in erro.errors()]) from erro
+
+
 class NaoDevolucao(BaseModel):
     data_prevista_devolucao: Any = None  # RN39: vazio = data limite atual
     motivo: Any = None
@@ -115,11 +147,17 @@ def _item(linha: dict, hoje: date, conf: PontosFacultativos) -> dict:
     emp = datas_de(linha)
     sit = situacao(emp, hoje, conf)
     aberto = sit in (Situacao.ATIVO, Situacao.ATRASADO)
+    aviso_pendente = aberto and linha["aviso_data"] is not None and linha["aviso_recusado_em"] is None
     objeto, contato = linha["objeto_nome"], linha["contato_nome"] or CONTATO_REMOVIDO
     return {
         "id": linha["id"],
         "conta_id": linha["conta_id"],
-        "objeto": {"id": linha["objeto_id"], "nome": objeto},
+        "objeto": {
+            "id": linha["objeto_id"],
+            "nome": objeto,
+            "categoria": linha["objeto_categoria"],
+            "foto_atualizada_em": linha["foto_atualizada_em"],  # RN79, RN80
+        },
         "contato": {"id": linha["contato_id"], "nome": contato},  # RN54
         "data_emprestimo": linha["data_emprestimo"],
         "prazo_dias": linha["prazo_dias"],
@@ -141,7 +179,19 @@ def _item(linha: dict, hoje: date, conf: PontosFacultativos) -> dict:
             "registrar_devolucao": aberto,  # RN32
             "registrar_nao_devolucao": aberto,  # RN38
             "editar_observacao": aberto,  # RN21
+            "confirmar_devolucao": aviso_pendente,  # devolução informada por quem pegou emprestado
+            "recusar_aviso": aviso_pendente,
         },
+        "aviso_devolucao": (
+            {
+                "data_devolucao": linha["aviso_data"],
+                "comentario": linha["aviso_comentario"],
+                "informado_em": linha["aviso_informado_em"],
+                "username": linha["aviso_username"],
+            }
+            if aviso_pendente else None
+        ),
+        "tem_foto_devolucao": linha["tem_foto_devolucao"],
         "aviso_renovacao": "Empréstimos atrasados não podem ser renovados" if sit is Situacao.ATRASADO else None,
         # RN60 — texto da confirmação de exclusão
         "confirmacao_exclusao": (
@@ -454,18 +504,25 @@ def renovar(
 @router.post("/{emprestimo_id}/devolucao")
 def registrar_devolucao(
     emprestimo_id: UUID,
-    dados: Devolucao,
+    entrada: Annotated[tuple[Devolucao, bytes | None], Depends(_entrada_devolucao)],
     acesso: Annotated[Acesso, Depends(exigir_permissao("emprestimos", "editar"))],
     conexao: Banco,
     agora: Agora,
 ) -> dict:
-    """RN32 a RN37. Os dias de atraso ficam gravados (RN36) e o objeto assume o estado do retorno (RN35)."""
+    """RN32 a RN37. Os dias de atraso ficam gravados (RN36) e o objeto assume o estado do retorno (RN35).
+
+    Com devolução informada pendente, é a confirmação do dono: sem data, vale a data informada (quem
+    devolveu não acumula atraso pela demora da confirmação), e a foto do aviso vira a foto da devolução.
+    """
+    dados, foto_enviada = entrada
     hoje = hoje_brasilia(agora)
     with conexao.cursor() as cur:
         linha = _buscar(cur, emprestimo_id, acesso, travar=True)
         if linha["encerramento"] is not None:
             raise ErroRegra(MSG_DEVOLUCAO_ENCERRADO, status.HTTP_409_CONFLICT)
-        data_devolucao = hoje if dados.data_devolucao in (None, "") else dados.data_devolucao  # RN34
+        aviso_pendente = linha["aviso_data"] is not None and linha["aviso_recusado_em"] is None
+        padrao = linha["aviso_data"] if aviso_pendente else hoje
+        data_devolucao = padrao if dados.data_devolucao in (None, "") else dados.data_devolucao  # RN34
         recusar_se(
             validar_devolucao(
                 data_devolucao,
@@ -476,6 +533,10 @@ def registrar_devolucao(
                 hoje,
             )
         )
+        foto = tratar_foto(foto_enviada).conteudo if foto_enviada is not None else None
+        if foto is None and aviso_pendente:
+            cur.execute("SELECT foto FROM aviso_devolucao WHERE emprestimo_id = %s", (emprestimo_id,))
+            foto = cur.fetchone()["foto"]
         d = ler_data(data_devolucao)
         atraso = dias_atraso_devolucao(d, linha["data_limite"], _conf(cur, linha["conta_id"]))
         cur.execute(
@@ -496,6 +557,13 @@ def registrar_devolucao(
             "UPDATE objeto SET estado_conservacao = %s, atualizado_em = now() WHERE id = %s",
             (dados.estado_conservacao_retorno, linha["objeto_id"]),
         )
+        if foto is not None:
+            cur.execute(
+                "INSERT INTO emprestimo_foto_devolucao (emprestimo_id, conteudo) VALUES (%s, %s)"
+                " ON CONFLICT (emprestimo_id) DO UPDATE SET conteudo = EXCLUDED.conteudo, atualizada_em = now()",
+                (emprestimo_id, foto),
+            )
+        cur.execute("DELETE FROM aviso_devolucao WHERE emprestimo_id = %s", (emprestimo_id,))
         return _recarregar(cur, emprestimo_id, hoje)
 
 
@@ -525,4 +593,63 @@ def registrar_nao_devolucao(
             " motivo_nao_devolucao = %s, encerrado_em = %s WHERE id = %s",
             (ler_data(data_prevista), texto(dados.motivo), agora, emprestimo_id),
         )
+        cur.execute("DELETE FROM aviso_devolucao WHERE emprestimo_id = %s", (emprestimo_id,))  # o aviso deixa de valer
         return _recarregar(cur, emprestimo_id, hoje)
+
+
+# ---------- devolução informada por quem pegou emprestado ----------
+
+CABECALHOS_FOTO = {"Cache-Control": "private, no-store"}  # como a foto do objeto (RN79)
+
+
+@router.delete("/{emprestimo_id}/aviso-devolucao", status_code=status.HTTP_204_NO_CONTENT)
+def recusar_aviso(
+    emprestimo_id: UUID,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("emprestimos", "editar"))],
+    conexao: Banco,
+    agora: Agora,
+) -> None:
+    """O dono não confirma a devolução informada: o aviso some, e quem informou é avisado e pode informar de novo."""
+    with conexao.cursor() as cur:
+        _buscar(cur, emprestimo_id, acesso, travar=True)
+        cur.execute(
+            "UPDATE aviso_devolucao SET recusado_em = %s, foto = NULL WHERE emprestimo_id = %s AND recusado_em IS NULL",
+            (agora, emprestimo_id),
+        )
+
+
+def foto_salva(cur, sql_foto: str, emprestimo_id: UUID) -> Response:
+    """Foto (WebP) guardada para o empréstimo, ou 404 "Foto não encontrada"."""
+    from app.rotas.objetos import MSG_SEM_FOTO
+
+    cur.execute(sql_foto, (emprestimo_id,))
+    linha = cur.fetchone()
+    if linha is None or linha["conteudo"] is None:
+        raise ErroRegra(MSG_SEM_FOTO, status.HTTP_404_NOT_FOUND)
+    return Response(bytes(linha["conteudo"]), media_type="image/webp", headers=CABECALHOS_FOTO)
+
+
+SQL_FOTO_DEVOLUCAO = "SELECT conteudo FROM emprestimo_foto_devolucao WHERE emprestimo_id = %s"
+SQL_FOTO_AVISO = "SELECT foto AS conteudo FROM aviso_devolucao WHERE emprestimo_id = %s AND recusado_em IS NULL"
+
+
+@router.get("/{emprestimo_id}/foto-devolucao", response_class=Response)
+def foto_da_devolucao(
+    emprestimo_id: UUID,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("emprestimos", "consultar"))],
+    conexao: Banco,
+) -> Response:
+    with conexao.cursor() as cur:
+        _buscar(cur, emprestimo_id, acesso)
+        return foto_salva(cur, SQL_FOTO_DEVOLUCAO, emprestimo_id)
+
+
+@router.get("/{emprestimo_id}/foto-aviso", response_class=Response)
+def foto_do_aviso(
+    emprestimo_id: UUID,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("emprestimos", "consultar"))],
+    conexao: Banco,
+) -> Response:
+    with conexao.cursor() as cur:
+        _buscar(cur, emprestimo_id, acesso)
+        return foto_salva(cur, SQL_FOTO_AVISO, emprestimo_id)

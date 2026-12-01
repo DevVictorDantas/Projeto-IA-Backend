@@ -3,6 +3,10 @@ fastapi==0.165.0
 uvicorn[standard]==0.54.0
 email-validator==2.4.0
 
+# Foto do objeto (RN79): upload multipart e tratamento da imagem
+python-multipart==0.0.34
+Pillow==13.0.0
+
 # Configuração: variáveis do arquivo .env (lidas com os.getenv)
 python-dotenv==1.2.4
 

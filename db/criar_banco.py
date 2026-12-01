@@ -19,6 +19,7 @@ from app.db import CONFIG, conectar
 
 log = logging.getLogger("empresta_ai.banco")
 SCHEMA_SQL = Path(__file__).resolve().parent / "schema.sql"
+TIPOS_SQL = Path(__file__).resolve().parent / "tipos.sql"  # antes do schema, em execução separada
 
 
 TABELAS_SQL = (
@@ -35,6 +36,7 @@ def criar_tabelas_que_faltam() -> list[str]:
         with conexao.cursor() as cur:
             cur.execute(TABELAS_SQL)
             antes = {linha["tablename"] for linha in cur.fetchall()}
+            cur.execute(TIPOS_SQL.read_text(encoding="utf-8"))  # confirma os valores novos de enum antes do uso
             cur.execute(SCHEMA_SQL.read_text(encoding="utf-8"))
             cur.execute(TABELAS_SQL)
             return sorted({linha["tablename"] for linha in cur.fetchall()} - antes)

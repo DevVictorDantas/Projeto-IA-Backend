@@ -37,3 +37,7 @@ services:
       # Sem /docs, /redoc e /openapi.json em produção
       - key: API_DOCS
         value: "0"
+      # A API fica atrás do proxy do Render: o IP do visitante (limite de tentativas de código
+      # de convite no criar conta) vem do último endereço do X-Forwarded-For
+      - key: API_ATRAS_DE_PROXY
+        value: "1"

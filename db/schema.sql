@@ -15,50 +15,13 @@
 --
 -- O banco (DB_NAME) já existe; este arquivo cria só os tipos, tabelas e índices que faltarem
 -- (IF NOT EXISTS) e roda a cada subida da API sem mexer no que já existe nem nos dados.
--- Atenção: coluna nova ou alterada numa tabela que já existe não é aplicada por aqui.
+-- Coluna nova numa tabela que já existe: ALTER TABLE ... ADD COLUMN IF NOT EXISTS logo após a tabela.
 -- =============================================================================
 
 BEGIN;
 
--- -----------------------------------------------------------------------------
--- Tipos enumerados
--- -----------------------------------------------------------------------------
-DO $$ BEGIN
-    CREATE TYPE categoria_objeto AS ENUM (            -- RN07
-    'CD', 'DVD/Blu-ray', 'Video game', 'Livro', 'Jogo de tabuleiro', 'Outros'
-);
-EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
-END $$;
-
-DO $$ BEGIN
-    CREATE TYPE estado_conservacao AS ENUM (          -- RN08 (ordem do melhor para o pior)
-    'Novo', 'Ótimo', 'Bom', 'Regular', 'Danificado'
-);
-EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
-END $$;
-
-DO $$ BEGIN
-    CREATE TYPE tipo_encerramento AS ENUM (           -- seção 8, D10
-    'Devolvido', 'Não devolvido'
-);
-EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
-END $$;
-
-DO $$ BEGIN
-    CREATE TYPE perfil_conta AS ENUM (                -- RN63
-    'Administrador', 'Dono'
-);
-EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
-END $$;
-
--- FORA DA ESPEC: permissões por perfil e por módulo, configuradas pelo administrador
--- (substituem a lista de ações da RN68).
-DO $$ BEGIN
-    CREATE TYPE modulo_permissao AS ENUM (
-    'objetos', 'contatos', 'emprestimos', 'pontos_facultativos'
-);
-EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
-END $$;
+-- Os tipos enumerados ficam em db/tipos.sql, aplicado antes deste arquivo (valor novo de enum
+-- não pode ser usado na mesma transação em que é criado).
 
 -- -----------------------------------------------------------------------------
 -- Conta (administrador ou dono)
@@ -106,8 +69,15 @@ CREATE TABLE IF NOT EXISTS permissao_perfil (
 );
 -- Padrão = comportamento da espec: o dono faz tudo só na própria conta (RN03); o administrador
 -- faz tudo em qualquer conta (RN72).
-INSERT INTO permissao_perfil (perfil, modulo, exclusivo_dono)
-SELECT p, m, p = 'Administrador'
+-- Contato (quem pegou emprestado) só tem a área "Peguei emprestado" (ver e usar código/informar
+-- devolução); o Dono também a tem. Editar e excluir não têm uso nesse módulo.
+INSERT INTO permissao_perfil (perfil, modulo, cadastrar, consultar, editar, excluir, exclusivo_dono)
+SELECT p, m,
+       p <> 'Contato' OR m = 'peguei_emprestado',
+       p <> 'Contato' OR m = 'peguei_emprestado',
+       p = 'Administrador' OR (p = 'Dono' AND m <> 'peguei_emprestado'),
+       p = 'Administrador' OR (p = 'Dono' AND m <> 'peguei_emprestado'),
+       p = 'Administrador'
 FROM unnest(enum_range(NULL::perfil_conta)) AS p, unnest(enum_range(NULL::modulo_permissao)) AS m
 ON CONFLICT (perfil, modulo) DO NOTHING;  -- não desfaz o que o administrador já marcou
 
@@ -127,6 +97,20 @@ CREATE TABLE IF NOT EXISTS objeto (
     CONSTRAINT objeto_id_conta_unico UNIQUE (id, conta_id)   -- alvo da FK composta do empréstimo (RN73)
 );
 CREATE INDEX IF NOT EXISTS objeto_conta_idx ON objeto (conta_id);
+-- Observação do objeto (detalhes técnicos), acrescentada depois: bancos antigos ganham a coluna aqui.
+ALTER TABLE objeto ADD COLUMN IF NOT EXISTS observacao text
+    CONSTRAINT objeto_obs_tamanho CHECK (observacao IS NULL OR char_length(observacao) <= 500);
+
+-- RN79: foto opcional do objeto, cadastrada pelo dono para mostrar o estado dele. Uma por objeto
+-- agora; fica numa tabela própria para permitir outras fotos no futuro. A API grava a foto já
+-- tratada (WebP, até 1024 px, sem metadados). A separação por conta vem do objeto (RN03).
+CREATE TABLE IF NOT EXISTS objeto_foto (
+    objeto_id     uuid PRIMARY KEY REFERENCES objeto (id) ON DELETE CASCADE,
+    conteudo      bytea       NOT NULL,
+    largura       integer     NOT NULL,
+    altura        integer     NOT NULL,
+    atualizada_em timestamptz NOT NULL DEFAULT now()
+);
 
 -- -----------------------------------------------------------------------------
 -- Contato
@@ -144,6 +128,31 @@ CREATE TABLE IF NOT EXISTS contato (
     CONSTRAINT contato_id_conta_unico UNIQUE (id, conta_id)  -- alvo da FK composta do empréstimo (RN73)
 );
 CREATE INDEX IF NOT EXISTS contato_conta_idx ON contato (conta_id);
+
+-- Quem pegou emprestado usa o sistema: o contato fica ligado à conta da pessoa depois que ela usa
+-- o código de convite gerado pelo dono. Uma conta liga a no máximo um contato de cada dono.
+ALTER TABLE contato ADD COLUMN IF NOT EXISTS conta_ligada_id uuid REFERENCES conta (id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS contato_ligacao_unica ON contato (conta_id, conta_ligada_id)
+    WHERE conta_ligada_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS contato_conta_ligada_idx ON contato (conta_ligada_id);
+
+-- Convite do contato: código de uso único, válido por 7 dias; gerar de novo troca o código.
+CREATE TABLE IF NOT EXISTS convite_contato (
+    contato_id uuid PRIMARY KEY REFERENCES contato (id) ON DELETE CASCADE,
+    codigo     text        NOT NULL UNIQUE,                 -- 8 caracteres, sem hífen
+    expira_em  timestamptz NOT NULL,
+    criado_em  timestamptz NOT NULL DEFAULT now()
+);
+
+-- Códigos errados (limite de 10 por hora, por conta ou, no criar conta, por IP).
+CREATE TABLE IF NOT EXISTS tentativa_convite (
+    id       bigserial PRIMARY KEY,
+    conta_id uuid REFERENCES conta (id) ON DELETE CASCADE,
+    ip       text,
+    em       timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tentativa_convite_conta_idx ON tentativa_convite (conta_id, em);
+CREATE INDEX IF NOT EXISTS tentativa_convite_ip_idx ON tentativa_convite (ip, em);
 
 -- -----------------------------------------------------------------------------
 -- Empréstimo
@@ -245,6 +254,28 @@ CREATE TABLE IF NOT EXISTS renovacao (
 CREATE INDEX IF NOT EXISTS renovacao_emprestimo_idx ON renovacao (emprestimo_id, data_renovacao);
 
 -- -----------------------------------------------------------------------------
+-- Devolução informada por quem pegou emprestado, com foto obrigatória (aviso até o dono confirmar
+-- ou recusar). Recusado: recusado_em preenchido, para avisar quem informou. Sai com o empréstimo.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS aviso_devolucao (
+    emprestimo_id  uuid PRIMARY KEY REFERENCES emprestimo (id) ON DELETE CASCADE,
+    data_devolucao date        NOT NULL,
+    comentario     text,
+    foto           bytea,                                              -- já tratada (RN79); some ao recusar
+    informado_por  uuid REFERENCES conta (id) ON DELETE SET NULL,
+    informado_em   timestamptz NOT NULL,
+    recusado_em    timestamptz,
+    CONSTRAINT aviso_comentario_tamanho CHECK (comentario IS NULL OR char_length(comentario) <= 500)
+);
+
+-- Foto da devolução (a do aviso, na confirmação, ou a que o dono anexou ao registrar).
+CREATE TABLE IF NOT EXISTS emprestimo_foto_devolucao (
+    emprestimo_id uuid PRIMARY KEY REFERENCES emprestimo (id) ON DELETE CASCADE,
+    conteudo      bytea       NOT NULL,
+    atualizada_em timestamptz NOT NULL DEFAULT now()
+);
+
+-- -----------------------------------------------------------------------------
 -- Outras datas não úteis da conta (RN78): cadastradas pelo dono, além dos feriados
 -- nacionais e dos pontos facultativos marcados (RN57).
 -- -----------------------------------------------------------------------------
@@ -258,6 +289,10 @@ CREATE TABLE IF NOT EXISTS data_nao_util (
     CONSTRAINT dnu_justificativa_tamanho CHECK (char_length(justificativa) <= 200)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS data_nao_util_unica ON data_nao_util (conta_id, data);   -- RN78: sem data repetida
+-- Período (vários dias de feriado): data = inicial, data_fim = final (NULL = um dia só). A API impede
+-- que períodos e datas da conta se sobreponham.
+ALTER TABLE data_nao_util ADD COLUMN IF NOT EXISTS data_fim date
+    CONSTRAINT dnu_periodo CHECK (data_fim IS NULL OR (data_fim > data AND data_fim - data < 60));
 
 -- -----------------------------------------------------------------------------
 -- Ajustes do dono nos pontos facultativos (RN57): nome e justificativa (valem todo ano) e datas

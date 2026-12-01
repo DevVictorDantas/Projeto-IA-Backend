@@ -93,7 +93,7 @@ TUDO = {"cadastrar": True, "consultar": True, "editar": True, "excluir": True}
 
 def perfil_completo(**por_modulo):
     """Corpo do "Salvar perfil": todos os módulos, com o padrão do dono e as mudanças pedidas."""
-    base = {m: {**TUDO, "exclusivo_dono": False} for m in ("objetos", "contatos", "emprestimos", "pontos_facultativos")}
+    base = {m: {**TUDO, "exclusivo_dono": False} for m in ("objetos", "contatos", "emprestimos", "pontos_facultativos", "peguei_emprestado")}
     for modulo, mudancas in por_modulo.items():
         base[modulo] = {**base[modulo], **mudancas}
     return base
@@ -108,7 +108,7 @@ def salvar(admin, perfil, corpo):
 
 def test_permissoes_iniciais(contas):
     corpo = cliente.get("/permissoes", headers=contas["admin"]).json()
-    assert set(corpo) == {"Administrador", "Dono"}
+    assert set(corpo) == {"Administrador", "Dono", "Contato"}
     assert corpo["Dono"]["objetos"] == {**TUDO, "exclusivo_dono": False}  # dono: só a própria conta (RN03)
     assert corpo["Administrador"]["objetos"] == {**TUDO, "exclusivo_dono": True}  # admin: qualquer conta (RN72)
 

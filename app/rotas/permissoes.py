@@ -14,13 +14,13 @@ from psycopg2.extensions import connection as Conexao
 from pydantic import BaseModel, ConfigDict
 
 from app.db import get_conexao
-from app.seguranca import PERFIL_ADMIN, PERFIL_DONO, exigir_admin
+from app.seguranca import PERFIL_ADMIN, PERFIL_CONTATO, PERFIL_DONO, exigir_admin
 
 router = APIRouter(prefix="/permissoes", tags=["permissões"], dependencies=[Depends(exigir_admin)])
 
 # LACUNA: mensagem para perfil inexistente (a espec não tem esta tela).
 MSG_PERFIL_INEXISTENTE = "Perfil não encontrado"
-PERFIS = (PERFIL_ADMIN, PERFIL_DONO)
+PERFIS = (PERFIL_ADMIN, PERFIL_DONO, PERFIL_CONTATO)
 
 
 class MarcasModulo(BaseModel):
@@ -42,6 +42,7 @@ class PermissoesPerfil(BaseModel):
     contatos: MarcasModulo
     emprestimos: MarcasModulo
     pontos_facultativos: MarcasModulo
+    peguei_emprestado: MarcasModulo
 
 
 def _ler_perfil(conexao: Conexao, perfil: str) -> PermissoesPerfil:

@@ -5,12 +5,13 @@ from datetime import date, datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile, status
 from psycopg2 import sql
 from psycopg2.extensions import connection as Conexao
 from pydantic import BaseModel
 
 from app.db import get_conexao
+from app.nucleo.imagens import TAMANHO_MAXIMO_FOTO, tratar_foto
 from app.nucleo.datas import Situacao, fmt, hoje_brasilia, houve_atraso, situacao, tempo_emprestado
 from app.nucleo.validacoes import CATEGORIAS, texto, validar_objeto
 from app.seguranca import Acesso, exigir_permissao
@@ -32,6 +33,7 @@ router = APIRouter(prefix="/objetos", tags=["objetos"])
 MSG_NAO_ENCONTRADO = "Objeto não encontrado"  # LACUNA: a espec não define (outra conta = inexistente, RN03)
 MSG_EMPRESTADO = "Este objeto está emprestado e não pode ser excluído"  # RN09, HU05
 MSG_HISTORICO_VAZIO = "Este objeto ainda não foi emprestado"  # HU14
+MSG_SEM_FOTO = "Foto não encontrada"  # LACUNA (RN79): a espec não define; GET da foto de objeto sem foto
 # LACUNA (HU03): mensagens de lista vazia e de busca sem resultado não definidas (textos do protótipo).
 MSG_LISTA_VAZIA = "Nenhum objeto cadastrado"
 MSG_BUSCA_VAZIA = "Nenhum objeto encontrado para a busca e o filtro escolhidos"
@@ -46,6 +48,7 @@ class DadosObjeto(BaseModel):
     nome: Any = None
     categoria: Any = None
     estado_conservacao: Any = None
+    observacao: Any = None  # detalhes técnicos, opcional (até 500)
 
 
 def _normalizar(t: str) -> str:
@@ -110,11 +113,12 @@ def cadastrar(
     agora: Agora,
 ) -> dict:
     """HU02 — RN06, RN07, RN08. Começa "Disponível"."""
-    recusar_se(validar_objeto(dados.nome, dados.categoria, dados.estado_conservacao))
+    recusar_se(validar_objeto(dados.nome, dados.categoria, dados.estado_conservacao, dados.observacao))
     with conexao.cursor() as cur:
         cur.execute(
-            "INSERT INTO objeto (conta_id, nome, categoria, estado_conservacao) VALUES (%s, %s, %s, %s) RETURNING id",
-            (acesso.conta_alvo, texto(dados.nome), dados.categoria, dados.estado_conservacao),
+            "INSERT INTO objeto (conta_id, nome, categoria, estado_conservacao, observacao)"
+            " VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (acesso.conta_alvo, texto(dados.nome), dados.categoria, dados.estado_conservacao, texto(dados.observacao) or None),
         )
         return _com_status(cur, cur.fetchone()["id"], hoje_brasilia(agora))
 
@@ -142,10 +146,11 @@ def editar(
     """HU04 — mesmas regras do cadastro. O estado de saída gravado nos empréstimos não muda (RN19)."""
     with conexao.cursor() as cur:
         _buscar(cur, objeto_id, acesso)
-        recusar_se(validar_objeto(dados.nome, dados.categoria, dados.estado_conservacao))
+        recusar_se(validar_objeto(dados.nome, dados.categoria, dados.estado_conservacao, dados.observacao))
         cur.execute(
-            "UPDATE objeto SET nome = %s, categoria = %s, estado_conservacao = %s, atualizado_em = now() WHERE id = %s",
-            (texto(dados.nome), dados.categoria, dados.estado_conservacao, objeto_id),
+            "UPDATE objeto SET nome = %s, categoria = %s, estado_conservacao = %s, observacao = %s, atualizado_em = now()"
+            " WHERE id = %s",
+            (texto(dados.nome), dados.categoria, dados.estado_conservacao, texto(dados.observacao) or None, objeto_id),
         )
         return _com_status(cur, objeto_id, hoje_brasilia(agora))
 
@@ -170,6 +175,60 @@ def excluir(
         cur.execute("DELETE FROM objeto WHERE id = %s", (objeto_id,))
 
 
+# ---------- RN79: foto do objeto ----------
+
+
+@router.put("/{objeto_id}/foto")
+def enviar_foto(
+    objeto_id: UUID,
+    foto: Annotated[UploadFile, File(description="JPEG, PNG ou WebP, até 5 MB")],
+    acesso: Annotated[Acesso, Depends(exigir_permissao("objetos", "editar"))],
+    conexao: Banco,
+    agora: Agora,
+) -> dict:
+    """RN79 — grava (ou troca) a foto do objeto, já tratada: WebP, até 1024 px, sem metadados."""
+    with conexao.cursor() as cur:
+        _buscar(cur, objeto_id, acesso)
+        tratada = tratar_foto(foto.file.read(TAMANHO_MAXIMO_FOTO + 1))  # lê só o necessário para recusar
+        cur.execute(
+            "INSERT INTO objeto_foto (objeto_id, conteudo, largura, altura) VALUES (%s, %s, %s, %s)"
+            " ON CONFLICT (objeto_id) DO UPDATE SET conteudo = EXCLUDED.conteudo, largura = EXCLUDED.largura,"
+            " altura = EXCLUDED.altura, atualizada_em = clock_timestamp()",
+            (objeto_id, tratada.conteudo, tratada.largura, tratada.altura),
+        )
+        return _com_status(cur, objeto_id, hoje_brasilia(agora))
+
+
+@router.delete("/{objeto_id}/foto", status_code=status.HTTP_204_NO_CONTENT)
+def remover_foto(
+    objeto_id: UUID,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("objetos", "editar"))],
+    conexao: Banco,
+) -> None:
+    """RN79 — remove a foto; sem foto, não é erro."""
+    with conexao.cursor() as cur:
+        _buscar(cur, objeto_id, acesso)
+        cur.execute("DELETE FROM objeto_foto WHERE objeto_id = %s", (objeto_id,))
+
+
+@router.get("/{objeto_id}/foto", response_class=Response)
+def ver_foto(
+    objeto_id: UUID,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("objetos", "consultar"))],
+    conexao: Banco,
+) -> Response:
+    """RN79 — a foto em WebP, só para quem vê o objeto (a separação por conta vem do objeto)."""
+    with conexao.cursor() as cur:
+        _buscar(cur, objeto_id, acesso)
+        cur.execute("SELECT conteudo FROM objeto_foto WHERE objeto_id = %s", (objeto_id,))
+        linha = cur.fetchone()
+    if linha is None:
+        raise ErroRegra(MSG_SEM_FOTO, status.HTTP_404_NOT_FOUND)
+    # no-store: a URL não muda com a versão, e o navegador não separa o cache por login. O frontend
+    # guarda a foto na memória da sessão (util/fotos.ts), por id + foto_atualizada_em.
+    return Response(bytes(linha["conteudo"]), media_type="image/webp", headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/{objeto_id}/historico")
 def historico(
     objeto_id: UUID,
@@ -183,7 +242,9 @@ def historico(
         objeto = _buscar(cur, objeto_id, acesso)
         conf = confs_das_contas(cur, [objeto["conta_id"]])[objeto["conta_id"]]
         cur.execute(
-            "SELECT e.*, c.nome AS contato_nome FROM emprestimo e LEFT JOIN contato c ON c.id = e.contato_id"
+            "SELECT e.*, c.nome AS contato_nome,"
+            " EXISTS (SELECT 1 FROM emprestimo_foto_devolucao fd WHERE fd.emprestimo_id = e.id) AS tem_foto_devolucao"
+            " FROM emprestimo e LEFT JOIN contato c ON c.id = e.contato_id"
             " WHERE e.objeto_id = %s ORDER BY e.data_emprestimo DESC, e.criado_em DESC",
             (objeto_id,),
         )
@@ -230,6 +291,7 @@ def historico(
                 ],
                 **textos_livres(linha),  # RN55
                 "aberto": sit in (Situacao.ATIVO, Situacao.ATRASADO),
+                "tem_foto_devolucao": linha["tem_foto_devolucao"],
             }
         )
     return {

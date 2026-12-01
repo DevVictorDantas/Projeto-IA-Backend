@@ -61,8 +61,12 @@ def banco(_banco_sessao, monkeypatch):
     conexao = db.conectar()
     with conexao, conexao.cursor() as cur:
         cur.execute("DELETE FROM conta")
-        cur.execute(  # padrão do schema.sql
-            "UPDATE permissao_perfil SET cadastrar = true, consultar = true, editar = true, excluir = true,"
+        cur.execute(  # padrão do schema.sql (perfil Contato só com "Peguei emprestado")
+            "UPDATE permissao_perfil SET"
+            " cadastrar = (perfil <> 'Contato' OR modulo = 'peguei_emprestado'),"
+            " consultar = (perfil <> 'Contato' OR modulo = 'peguei_emprestado'),"
+            " editar = (perfil = 'Administrador' OR (perfil = 'Dono' AND modulo <> 'peguei_emprestado')),"
+            " excluir = (perfil = 'Administrador' OR (perfil = 'Dono' AND modulo <> 'peguei_emprestado')),"
             " exclusivo_dono = (perfil = 'Administrador')"
         )
     yield conexao

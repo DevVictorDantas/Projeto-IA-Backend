@@ -42,6 +42,7 @@ MSG_SEM_LOGIN = "Entre para continuar"
 
 PERFIL_ADMIN = "Administrador"
 PERFIL_DONO = "Dono"
+PERFIL_CONTATO = "Contato"  # quem pegou emprestado: só a área "Peguei emprestado"
 
 # Senhas guardadas com bcrypt (custo 12). O argon2 fica só para conferir senhas gravadas antes da
 # troca: no próximo login certo, a senha é regravada em bcrypt (senha_confere_e_atualiza).
@@ -173,7 +174,7 @@ def exigir_admin(conta: ContaAtual) -> dict:
 # DESMARCADO = só nos da própria conta. Gerenciar contas e permissões é sempre só do
 # perfil Administrador (exigir_admin), sem depender dessas marcas.
 # -----------------------------------------------------------------------------
-MODULOS = ("objetos", "contatos", "emprestimos", "pontos_facultativos")
+MODULOS = ("objetos", "contatos", "emprestimos", "pontos_facultativos", "peguei_emprestado")
 OPERACOES = ("cadastrar", "consultar", "editar", "excluir")
 # LACUNA: a espec não define mensagem para conta inexistente.
 MSG_CONTA_NAO_ENCONTRADA = "Conta não encontrada"
@@ -217,6 +218,14 @@ def ler_permissoes(conexao: Conexao, perfil: str, modulo: str) -> dict | None:
             (perfil, modulo),
         )
         return cur.fetchone()
+
+
+def modulos_da_conta(conexao: Conexao, perfil: str) -> list[str]:
+    """Módulos que o perfil pode consultar, na ordem de MODULOS (o frontend monta o menu com eles)."""
+    with conexao.cursor() as cur:
+        cur.execute("SELECT modulo::text AS modulo FROM permissao_perfil WHERE perfil = %s AND consultar", (perfil,))
+        marcados = {linha["modulo"] for linha in cur.fetchall()}
+    return [m for m in MODULOS if m in marcados]
 
 
 def exigir_permissao(modulo: str, operacao: str):

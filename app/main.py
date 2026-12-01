@@ -13,8 +13,9 @@ from fastapi.responses import JSONResponse
 from psycopg2.extensions import connection as Conexao
 
 from app.db import get_conexao
-from app.rotas import auth, configuracoes, contas, contatos, emprestimos, objetos, painel, permissoes
+from app.rotas import auth, configuracoes, contas, contatos, emprestimos, objetos, painel, peguei_emprestado, permissoes
 from app.seguranca import CABECALHO_EXPIRA_EM, CABECALHO_TOKEN
+from app.nucleo.imagens import MSG_TAMANHO_FOTO, TAMANHO_MAXIMO_FOTO
 from app.servicos import ErroRegra
 from db.criar_banco import preparar_banco
 
@@ -58,6 +59,23 @@ async def renovar_sessao(request: Request, call_next):
     return resposta
 
 
+# RN79: o envio da foto chega inteiro antes da rota rodar. Pedido declarado bem maior que o limite
+# (folga para os cabeçalhos do multipart) é recusado logo, sem receber o arquivo.
+LIMITE_PEDIDO_FOTO = TAMANHO_MAXIMO_FOTO + 64 * 1024
+
+
+@app.middleware("http")
+async def limitar_envio_de_foto(request: Request, call_next):
+    envio_de_foto = (request.method == "PUT" and request.url.path.endswith("/foto")) or (
+        request.method == "POST" and request.url.path.endswith("/devolucao")
+    )
+    if envio_de_foto:
+        tamanho = request.headers.get("content-length", "")
+        if tamanho.isdigit() and int(tamanho) > LIMITE_PEDIDO_FOTO:
+            return JSONResponse(status_code=422, content={"detail": MSG_TAMANHO_FOTO, "erros": [MSG_TAMANHO_FOTO]})
+    return await call_next(request)
+
+
 # Frontend (React + Vite) em outro endereço: libera a origem e expõe os cabeçalhos com o token
 # renovado a cada pedido (RN76), para o navegador deixar o frontend lê-los.
 ORIGENS_FRONTEND = [o.strip() for o in os.getenv("FRONTEND_ORIGENS", "http://localhost:5173").split(",") if o.strip()]
@@ -76,6 +94,7 @@ app.include_router(objetos.router)
 app.include_router(contatos.router)
 app.include_router(emprestimos.router)
 app.include_router(configuracoes.router)
+app.include_router(peguei_emprestado.router)
 
 
 @app.exception_handler(ErroRegra)

@@ -35,7 +35,9 @@ def test_entrar_com_email(victor):
     assert resposta.status_code == 200
     corpo = resposta.json()
     assert corpo["token_type"] == "bearer"
-    assert corpo["conta"] == {"id": str(victor["id"]), "email": "victor@exemplo.com", "username": "victor", "perfil": "Dono"}
+    assert corpo["conta"] == {"id": str(victor["id"]), "email": "victor@exemplo.com", "username": "victor", "perfil": "Dono",
+        "modulos": ["objetos", "contatos", "emprestimos", "pontos_facultativos", "peguei_emprestado"],
+    }
 
 
 @pytest.mark.parametrize("login", ["victor", "Victor", "VICTOR@Exemplo.com", "  victor  "])

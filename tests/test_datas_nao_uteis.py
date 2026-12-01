@@ -178,3 +178,51 @@ def test_admin_edita_ponto_na_conta_escolhida(dono, criar_conta, hoje):
     admin.put(f"{PONTOS}/cinzas?conta={dono.conta_id}", json={"nome": "Cinzas", "datas": ["2026-02-18"]})
     assert ponto(dono, "cinzas")["nome"] == "Cinzas"
     assert ponto(admin, "cinzas")["nome"] == "Quarta-feira de Cinzas"
+
+
+# --- Período (data inicial e data final) ------------------------------------------------------
+
+
+def test_cadastra_periodo_e_lista_uma_linha(dono):
+    resposta = dono.post(URL, json={"data": "2026-12-28", "data_fim": "2026-12-31", "nome": "Recesso de fim de ano"})
+    assert resposta.status_code == 201, resposta.json()
+    assert (resposta.json()["data"], resposta.json()["data_fim"]) == ("2026-12-28", "2026-12-31")
+    cadastrar(dono, "2026-07-09", "Revolução")
+    itens = dono.get(URL).json()["itens"]
+    assert [(i["data"], i["data_fim"]) for i in itens] == [("2026-07-09", None), ("2026-12-28", "2026-12-31")]
+
+
+def test_data_final_igual_a_inicial_vira_um_dia(dono):
+    resposta = dono.post(URL, json={"data": "2026-07-09", "data_fim": "2026-07-09", "nome": "Revolução"})
+    assert resposta.json()["data_fim"] is None
+
+
+def test_erros_do_periodo(dono):
+    assert dono.post(URL, json={"data": "2026-12-10", "data_fim": "2026-12-08", "nome": "x"}).json()["erros"] == [
+        "A data final não pode ser anterior à data inicial"
+    ]
+    assert dono.post(URL, json={"data": "2026-01-01", "data_fim": "2026-03-15", "nome": "x"}).json()["erros"] == [
+        "O período deve ter no máximo 60 dias"
+    ]
+    assert dono.post(URL, json={"data": "2026-01-01", "data_fim": "31/02/2026", "nome": "x"}).json()["erros"] == [
+        "Data final inválida"
+    ]
+
+
+def test_periodo_nao_pode_cobrir_data_ja_cadastrada(dono):
+    cadastrar(dono, "2026-12-30", "Véspera")
+    resposta = dono.post(URL, json={"data": "2026-12-28", "data_fim": "2026-12-31", "nome": "Recesso"})
+    assert erro(resposta, 409) == "O período inclui uma data já cadastrada"
+    periodo = dono.post(URL, json={"data": "2027-01-04", "data_fim": "2027-01-08", "nome": "Férias coletivas"}).json()
+    assert erro(dono.post(URL, json={"data": "2027-01-06", "nome": "Outra"}), 409) == "Essa data já está cadastrada"
+    # editar o próprio período não conflita com ele mesmo
+    editado = dono.put(f"{URL}/{periodo['id']}", json={"data": "2027-01-04", "data_fim": "2027-01-09", "nome": "Férias"})
+    assert editado.status_code == 200 and editado.json()["data_fim"] == "2027-01-09"
+
+
+def test_todos_os_dias_do_periodo_deixam_de_ser_uteis(dono, hoje):
+    hoje("2026-11-03")
+    emp = emprestar(dono, novo_objeto(dono, "Dom Casmurro"), novo_contato(dono, "Ana Souza"), "2026-11-03", 7)
+    dono.post(URL, json={"data": "2026-11-11", "data_fim": "2026-11-13", "nome": "Recesso"})  # qua a sex
+    hoje("2026-11-14")  # sábado: limite terça 10/11, tolerância até a segunda 16/11
+    assert dono.get(f"/emprestimos/{emp}").json()["situacao"] == "Ativo"

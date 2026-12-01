@@ -16,6 +16,7 @@ from app.db import get_conexao
 from app.seguranca import (
     MSG_CONTA_NAO_ENCONTRADA,
     PERFIL_ADMIN,
+    PERFIL_CONTATO,
     PERFIL_DONO,
     MSG_SENHA_LONGA,
     encerrar_sessoes,
@@ -44,7 +45,7 @@ MSG_PERFIL_INVALIDO = "Escolha o perfil: Administrador ou Dono"
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")  # mesmo formato do CHECK em schema.sql
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,30}$")  # RN74 (mesmo CHECK do schema.sql)
 SENHA_MINIMA = 8  # RN02
-PERFIS = (PERFIL_ADMIN, PERFIL_DONO)  # RN63
+PERFIS = (PERFIL_ADMIN, PERFIL_DONO, PERFIL_CONTATO)  # RN63 + Contato (quem pegou emprestado)
 
 # Os limites de tamanho abaixo só barram abuso; as regras da espec são conferidas no código,
 # para devolver as mensagens exatas.

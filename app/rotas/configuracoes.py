@@ -171,20 +171,36 @@ def ajustar_ponto(
 MSG_DATA_REPETIDA = "Essa data já está cadastrada"  # RN78
 MSG_DATA_NAO_ENCONTRADA = "Data não encontrada"  # LACUNA: outra conta = inexistente (RN03)
 MSG_SEM_DATAS = "Nenhuma data cadastrada"  # RN78
+MSG_PERIODO_REPETIDO = "O período inclui uma data já cadastrada"
+COLUNAS_DATA = "id, conta_id, data, data_fim, nome, justificativa"
 
 class DadosDataNaoUtil(BaseModel):
-    data: Any = None
+    data: Any = None  # data inicial (ou a única)
+    data_fim: Any = None  # data final do período; vazia ou igual à inicial = um dia só
     nome: Any = None
     justificativa: Any = None
 
 
 def _data_saida(linha: dict) -> dict:
-    return {**linha, "data": linha["data"].isoformat()}
+    fim = linha["data_fim"]
+    return {**linha, "data": linha["data"].isoformat(), "data_fim": fim.isoformat() if fim else None}
 
 
 def _valores(dados: DadosDataNaoUtil) -> tuple:
-    recusar_se(validar_data_nao_util(dados.data, dados.nome, dados.justificativa))
-    return ler_data(dados.data), texto(dados.nome), texto(dados.justificativa) or None
+    recusar_se(validar_data_nao_util(dados.data, dados.nome, dados.justificativa, dados.data_fim))
+    inicio, fim = ler_data(dados.data), ler_data(dados.data_fim) if dados.data_fim not in (None, "") else None
+    return inicio, (fim if fim and fim > inicio else None), texto(dados.nome), texto(dados.justificativa) or None
+
+
+def _recusar_sobreposicao(cur, conta_id: UUID, inicio, fim, sem_id: UUID | None = None) -> None:
+    """Nenhum dia pode estar em duas datas/períodos da conta."""
+    cur.execute(
+        "SELECT 1 FROM data_nao_util WHERE conta_id = %s AND id IS DISTINCT FROM %s"
+        " AND daterange(data, coalesce(data_fim, data), '[]') && daterange(%s, %s, '[]')",
+        (conta_id, sem_id, inicio, fim or inicio),
+    )
+    if cur.fetchone():
+        raise ErroRegra(MSG_PERIODO_REPETIDO if fim else MSG_DATA_REPETIDA, status.HTTP_409_CONFLICT)
 
 
 def _gravar(cur, comando: str, params: tuple) -> dict:
@@ -197,7 +213,7 @@ def _gravar(cur, comando: str, params: tuple) -> dict:
 
 
 def _buscar_data(cur, data_id: UUID, acesso: Acesso) -> dict:
-    cur.execute("SELECT id, conta_id, data, nome, justificativa FROM data_nao_util WHERE id = %s", (data_id,))
+    cur.execute("SELECT id, conta_id, data, data_fim, nome, justificativa FROM data_nao_util WHERE id = %s", (data_id,))
     linha = cur.fetchone()
     if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
         raise ErroRegra(MSG_DATA_NAO_ENCONTRADA, status.HTTP_404_NOT_FOUND)
@@ -212,7 +228,7 @@ def listar_datas(
     """Datas da conta (a própria ou a escolhida com ?conta=), da mais antiga para a mais nova."""
     with conexao.cursor() as cur:
         cur.execute(
-            "SELECT id, conta_id, data, nome, justificativa FROM data_nao_util WHERE conta_id = %s ORDER BY data",
+            "SELECT id, conta_id, data, data_fim, nome, justificativa FROM data_nao_util WHERE conta_id = %s ORDER BY data",
             (acesso.conta_alvo,),
         )
         itens = [_data_saida(linha) for linha in cur.fetchall()]
@@ -226,13 +242,14 @@ def cadastrar_data(
     conexao: Annotated[Conexao, Depends(get_conexao)],
 ) -> dict:
     """RN78 — vale na hora para os empréstimos em aberto (RN59)."""
-    data, nome, justificativa = _valores(dados)
+    data, data_fim, nome, justificativa = _valores(dados)
     with conexao.cursor() as cur:
+        _recusar_sobreposicao(cur, acesso.conta_alvo, data, data_fim)
         return _gravar(
             cur,
-            "INSERT INTO data_nao_util (conta_id, data, nome, justificativa) VALUES (%s, %s, %s, %s)"
-            " RETURNING id, conta_id, data, nome, justificativa",
-            (acesso.conta_alvo, data, nome, justificativa),
+            "INSERT INTO data_nao_util (conta_id, data, data_fim, nome, justificativa) VALUES (%s, %s, %s, %s, %s)"
+            " RETURNING id, conta_id, data, data_fim, nome, justificativa",
+            (acesso.conta_alvo, data, data_fim, nome, justificativa),
         )
 
 
@@ -244,13 +261,14 @@ def editar_data(
     conexao: Annotated[Conexao, Depends(get_conexao)],
 ) -> dict:
     with conexao.cursor() as cur:
-        _buscar_data(cur, data_id, acesso)
-        data, nome, justificativa = _valores(dados)
+        atual = _buscar_data(cur, data_id, acesso)
+        data, data_fim, nome, justificativa = _valores(dados)
+        _recusar_sobreposicao(cur, atual["conta_id"], data, data_fim, sem_id=data_id)
         return _gravar(
             cur,
-            "UPDATE data_nao_util SET data = %s, nome = %s, justificativa = %s WHERE id = %s"
-            " RETURNING id, conta_id, data, nome, justificativa",
-            (data, nome, justificativa, data_id),
+            "UPDATE data_nao_util SET data = %s, data_fim = %s, nome = %s, justificativa = %s WHERE id = %s"
+            " RETURNING id, conta_id, data, data_fim, nome, justificativa",
+            (data, data_fim, nome, justificativa, data_id),
         )
 
 

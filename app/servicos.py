@@ -1,7 +1,7 @@
 """Peças comuns às rotas de dados: momento atual, erros de regra, status do objeto e textos."""
 
 from collections.abc import Iterable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 from psycopg2 import sql
@@ -52,10 +52,11 @@ def confs_das_contas(cur, conta_ids: Iterable[UUID]) -> dict[UUID, PontosFaculta
         (ids,),
     )
     contas = cur.fetchall()
-    cur.execute("SELECT conta_id, data FROM data_nao_util WHERE conta_id = ANY(%s)", (ids,))  # RN78
+    cur.execute("SELECT conta_id, data, data_fim FROM data_nao_util WHERE conta_id = ANY(%s)", (ids,))  # RN78
     outras: dict[UUID, set] = {}
-    for linha in cur.fetchall():
-        outras.setdefault(linha["conta_id"], set()).add(linha["data"])
+    for linha in cur.fetchall():  # período: todos os dias, da data inicial à final
+        dias_do_periodo = ((linha["data_fim"] or linha["data"]) - linha["data"]).days + 1
+        outras.setdefault(linha["conta_id"], set()).update(linha["data"] + timedelta(days=n) for n in range(dias_do_periodo))
     cur.execute("SELECT conta_id, chave, ano, datas FROM ponto_facultativo_data WHERE conta_id = ANY(%s)", (ids,))
     editadas: dict[UUID, dict] = {}  # RN57: datas de ponto editadas para um ano
     for linha in cur.fetchall():
@@ -127,10 +128,11 @@ def status_objeto(
 # SQL que traz, para cada objeto, o empréstimo em aberto (RN05: no máximo um) e o encerramento do
 # empréstimo mais recente. LACUNA (RN10, RN50): desempate por ordem de registro.
 SQL_OBJETOS_COM_STATUS = """
-    SELECT o.id, o.conta_id, o.nome, o.categoria, o.estado_conservacao, o.criado_em,
+    SELECT o.id, o.conta_id, o.nome, o.categoria, o.estado_conservacao, o.observacao, o.criado_em,
            ab.id AS emprestimo_aberto_id, ab.data_emprestimo, ab.data_limite, ct.nome AS contato_nome,
-           ult.encerramento AS ultimo_encerramento
+           ult.encerramento AS ultimo_encerramento, fo.atualizada_em AS foto_atualizada_em
     FROM objeto o
+    LEFT JOIN objeto_foto fo ON fo.objeto_id = o.id
     LEFT JOIN emprestimo ab ON ab.objeto_id = o.id AND ab.encerramento IS NULL
     LEFT JOIN contato ct ON ct.id = ab.contato_id
     LEFT JOIN LATERAL (
@@ -162,8 +164,10 @@ def objeto_com_status(linha: dict, hoje: date, conf: PontosFacultativos) -> dict
         "nome": linha["nome"],
         "categoria": linha["categoria"],
         "estado_conservacao": linha["estado_conservacao"],
+        "observacao": linha["observacao"],
         "status": st["status"],
         "status_texto": st["texto"],
         "atrasado": st["atrasado"],
         "emprestimo_aberto_id": linha["emprestimo_aberto_id"],
+        "foto_atualizada_em": linha["foto_atualizada_em"],  # RN79: versão da foto; None = sem foto
     }

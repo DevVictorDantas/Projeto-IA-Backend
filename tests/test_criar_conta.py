@@ -1,4 +1,4 @@
-"""HU01/RN77 — O visitante cria a própria conta, sempre com perfil Dono."""
+"""HU01/RN77 — O visitante cria a própria conta: "Sou dono" (perfil Dono) ou "Peguei emprestado" (perfil Contato)."""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,7 +7,10 @@ from app.main import app
 
 cliente = TestClient(app)
 
-NOVA = {"email": "victor@exemplo.com", "username": "victor", "senha": "senha-forte-10", "confirmacao_senha": "senha-forte-10"}
+NOVA = {
+    "email": "victor@exemplo.com", "username": "victor", "senha": "senha-forte-10", "confirmacao_senha": "senha-forte-10",
+    "tipo": "dono",
+}
 
 
 def criar(**mudancas):
