@@ -7,7 +7,7 @@ import pytest
 from PIL import Image
 
 from conftest import entrar_api
-from test_acervo import emprestar, erro, novo_contato, novo_objeto
+from test_acervo import emprestar, erro, mudar_permissao, novo_contato, novo_objeto
 
 URL = "/peguei-emprestado"
 SEM_LIGACAO = "Você ainda não tem empréstimos ligados à sua conta. Peça ao dono o código do convite."
@@ -21,7 +21,7 @@ def ligar(dono, contato_id, quem):
 
 @pytest.fixture
 def ana(criar_conta):
-    conta = criar_conta("ana@exemplo.com", "ana", "senha-forte-10", perfil="Contato")
+    conta = criar_conta("ana@exemplo.com", "ana", "senha-forte-10")
     api = entrar_api("ana", "senha-forte-10")
     api.conta_id = str(conta["id"])
     return api
@@ -100,7 +100,7 @@ def test_prazo_usa_o_calendario_do_dono(dono, ana, hoje):
 
 
 def test_isolamento(cenario, dono, ana, criar_conta):
-    criar_conta("bia@exemplo.com", "bia", "senha-forte-10", perfil="Contato")
+    criar_conta("bia@exemplo.com", "bia", "senha-forte-10")
     bia = entrar_api("bia", "senha-forte-10")
     assert bia.get(URL).json()["em_aberto"]["itens"] == []
     for caminho in (f"{URL}/{cenario['livro']}", f"{URL}/{cenario['livro']}/foto"):
@@ -131,7 +131,7 @@ def test_dois_donos_e_dono_tambem_usa_a_area(dono, ana, criar_conta):
         emprestar(quem, novo_objeto(quem, nome), contato, "2026-11-02", 10)
     itens = ana.get(URL).json()["em_aberto"]["itens"]
     assert sorted((i["objeto"]["nome"], i["dono"]["username"]) for i in itens) == [("Jogo da Bia", "bia"), ("Livro do Victor", "victor")]
-    # victor (perfil Dono) pegou algo da Bia
+    # victor (que também empresta) pegou algo da Bia
     contato_victor = novo_contato(bia, "Victor")
     ligar(bia, contato_victor, dono)
     emprestar(bia, novo_objeto(bia, "Catan"), contato_victor, "2026-11-02", 10)
@@ -157,10 +157,6 @@ def test_foto_do_objeto(cenario, dono, ana):
     assert ana.get(URL).json()["em_aberto"]["itens"][0]["objeto"]["foto_atualizada_em"]
 
 
-def test_sem_permissao_de_consultar(cenario, ana, criar_conta):
-    criar_conta("administrador@admin.com", "admin", "admin123", perfil="Administrador")
-    admin = entrar_api("admin", "admin123")
-    marcas = admin.get("/permissoes/Contato").json()
-    marcas["peguei_emprestado"]["consultar"] = False
-    admin.put("/permissoes/Contato", json=marcas)
+def test_sem_permissao_de_consultar(cenario, ana, banco):
+    mudar_permissao(banco, ana.comunidade_id, "peguei_emprestado", consultar=False)  # papel Membro
     assert ana.get(URL).status_code == 403

@@ -45,6 +45,21 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
 END $$;
 
+-- Comunidades: papel de quem participa e situação da participação (pedido, aprovada, suspensa).
+DO $$ BEGIN
+    CREATE TYPE papel_comunidade AS ENUM (
+    'Administrador', 'Membro'
+);
+EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE situacao_participacao AS ENUM (
+    'Pendente', 'Aprovada', 'Suspensa'
+);
+EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
+END $$;
+
 -- Valores acrescentados depois (bancos criados antes recebem aqui, uma vez só):
 ALTER TYPE categoria_objeto ADD VALUE IF NOT EXISTS 'Ferramentas' BEFORE 'Outros';      -- RN07
 ALTER TYPE perfil_conta ADD VALUE IF NOT EXISTS 'Contato';                              -- quem pegou emprestado

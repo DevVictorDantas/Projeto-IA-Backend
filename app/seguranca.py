@@ -1,7 +1,9 @@
 """Segurança: hash de senha (bcrypt), token JWT e as dependências que protegem as rotas.
 
-A cada requisição protegida, a conta é relida do banco: conta desativada (RN66), perfil
-alterado (RN63) ou permissão retirada (RN69) valem na hora, sem esperar o token vencer.
+A cada requisição protegida, a conta é relida do banco: conta desativada (RN66), participação
+suspensa ou papel alterado, comunidade desativada ou permissão retirada (RN69) valem na hora, sem
+esperar o token vencer. Nas rotas de dados, o cabeçalho X-Comunidade escolhe a comunidade, e
+comunidade_atual define a variável do RLS (app.comunidade_id) na transação do pedido.
 
 Sessão por inatividade (RN76): o token vale 60 minutos, mas cada requisição autenticada
 devolve um token novo, com mais 60 minutos, nos cabeçalhos X-Token e X-Token-Expira-Em.
@@ -16,7 +18,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 import jwt
-from fastapi import Depends, HTTPException, Query, Request, status
+from fastapi import Depends, Header, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg2 import sql
 from psycopg2.extensions import connection as Conexao
@@ -24,7 +26,7 @@ from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 from pwdlib.hashers.bcrypt import BcryptHasher
 
-from app.db import get_conexao  # também carrega o backend/.env
+from app.db import definir_comunidade, get_conexao  # também carrega o backend/.env
 
 JWT_SECRET = os.getenv("JWT_SECRET", "")
 JWT_EXPIRA_MINUTOS = int(os.getenv("JWT_EXPIRA_MINUTOS", "60"))  # RN76
@@ -39,10 +41,6 @@ MSG_SESSAO_EXPIRADA = "Sua sessão expirou. Entre novamente"  # RN76
 MSG_SEM_PERMISSAO = "Você não tem permissão para esta ação"  # RN71
 # LACUNA (RN01): a espec só diz que, sem login, a tela volta para a de entrar; não define texto.
 MSG_SEM_LOGIN = "Entre para continuar"
-
-PERFIL_ADMIN = "Administrador"
-PERFIL_DONO = "Dono"
-PERFIL_CONTATO = "Contato"  # quem pegou emprestado: só a área "Peguei emprestado"
 
 # Senhas guardadas com bcrypt (custo 12). O argon2 fica só para conferir senhas gravadas antes da
 # troca: no próximo login certo, a senha é regravada em bcrypt (senha_confere_e_atualiza).
@@ -138,7 +136,8 @@ def conta_atual(
         raise _nao_autorizado(MSG_SEM_LOGIN) from None
     with conexao.cursor() as cur:
         cur.execute(
-            "SELECT id, email, username, perfil, ativa, sessao_valida_desde FROM conta WHERE id = %s", (conta_id,)
+            "SELECT id, email, username, perfil, administrador_plataforma, ativa, sessao_valida_desde"
+            " FROM conta WHERE id = %s", (conta_id,)
         )
         conta = cur.fetchone()
     if conta is None:
@@ -160,39 +159,132 @@ def encerrar_sessoes(cur, conta_id: UUID) -> None:
 ContaAtual = Annotated[dict, Depends(conta_atual)]
 
 
-def exigir_admin(conta: ContaAtual) -> dict:
-    """Só o perfil Administrador: gerenciar contas (RN64) e permissões."""
-    if conta["perfil"] != PERFIL_ADMIN:
+def exigir_plataforma(conta: ContaAtual) -> dict:
+    """Só o administrador da plataforma: contas (HU18) e comunidades (HU27)."""
+    if not conta["administrador_plataforma"]:
         raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
     return conta
 
 
 # -----------------------------------------------------------------------------
-# Permissões por perfil e módulo — FORA DA ESPEC (pedido do dono; substitui RN68–RN70).
-# O administrador marca, por perfil e módulo: cadastrar, consultar, editar, excluir e
-# "exclusivo dono". "Exclusivo dono" MARCADO = também vê e opera nos dados das outras contas;
-# DESMARCADO = só nos da própria conta. Gerenciar contas e permissões é sempre só do
-# perfil Administrador (exigir_admin), sem depender dessas marcas.
+# Comunidade do pedido (RN96–RN99): cabeçalho X-Comunidade + variável do RLS.
+# -----------------------------------------------------------------------------
+PAPEL_ADMIN = "Administrador"
+PAPEL_MEMBRO = "Membro"
+CABECALHO_COMUNIDADE = "X-Comunidade"
+SITUACAO_APROVADA = "Aprovada"
+
+
+@dataclass(frozen=True)
+class Comunidade:
+    """Comunidade em que o pedido trabalha.
+
+    papel = papel da participação Aprovada; para o administrador da plataforma, sempre
+    "Administrador" (permissões do papel Administrador da comunidade), participe ou não, e com
+    qualquer papel. participa = tem participação Aprovada.
+    """
+
+    id: UUID
+    nome: str
+    papel: str
+    participa: bool
+
+
+def comunidade_atual(
+    conta: ContaAtual,
+    conexao: Annotated[Conexao, Depends(get_conexao)],
+    x_comunidade: Annotated[
+        str | None, Header(alias=CABECALHO_COMUNIDADE, description="Comunidade em que se está trabalhando")
+    ] = None,
+) -> Comunidade:
+    """Dependência das rotas de dados: confere o X-Comunidade e define a variável do RLS.
+
+    Aceita só comunidade ativa em que a conta tem participação Aprovada, ou qualquer comunidade
+    ativa para o administrador da plataforma. Qualquer outro caso (sem cabeçalho, texto que não é
+    uuid, comunidade inexistente, desativada, participação Pendente ou Suspensa, sem participação)
+    dá o mesmo 403, que não revela se a comunidade existe.
+    """
+    proibido = HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
+    try:
+        comunidade_id = UUID((x_comunidade or "").strip())
+    except ValueError:
+        raise proibido from None
+    with conexao.cursor() as cur:
+        cur.execute(
+            "SELECT c.id, c.nome, p.papel::text AS papel, p.situacao::text AS situacao"
+            " FROM comunidade c"
+            " LEFT JOIN participacao p ON p.comunidade_id = c.id AND p.conta_id = %s"
+            " WHERE c.id = %s AND c.ativa",
+            (conta["id"], comunidade_id),
+        )
+        linha = cur.fetchone()
+    if linha is None:
+        raise proibido
+    participa = linha["situacao"] == SITUACAO_APROVADA
+    if conta["administrador_plataforma"]:
+        # A plataforma é Administrador em qualquer comunidade, mesmo onde participa como Membro.
+        papel = PAPEL_ADMIN
+    elif participa:
+        papel = linha["papel"]
+    else:
+        raise proibido
+    comunidade = Comunidade(linha["id"], linha["nome"], papel, participa=participa)
+    definir_comunidade(conexao, comunidade.id)
+    return comunidade
+
+
+ComunidadeAtual = Annotated[Comunidade, Depends(comunidade_atual)]
+
+
+def exigir_admin_comunidade(conta: ContaAtual, comunidade: ComunidadeAtual) -> Comunidade:
+    """Administrador da comunidade do X-Comunidade, ou da plataforma: participações e permissões."""
+    if comunidade.papel != PAPEL_ADMIN and not conta["administrador_plataforma"]:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
+    return comunidade
+
+
+# -----------------------------------------------------------------------------
+# Permissões por papel, módulo e comunidade — FORA DA ESPEC (pedido do dono; RN68–RN70).
+# O administrador marca, por papel e módulo: cadastrar, consultar, editar, excluir e
+# "exclusivo dono". "Exclusivo dono" MARCADO = também vê e opera nos dados das outras contas da
+# comunidade; DESMARCADO = só nos da própria conta.
 # -----------------------------------------------------------------------------
 MODULOS = ("objetos", "contatos", "emprestimos", "pontos_facultativos", "peguei_emprestado")
 OPERACOES = ("cadastrar", "consultar", "editar", "excluir")
 # LACUNA: a espec não define mensagem para conta inexistente.
 MSG_CONTA_NAO_ENCONTRADA = "Conta não encontrada"
+MSG_ESCOLHA_CONTA = "Escolha a conta em que vai trabalhar"
 
 
 @dataclass(frozen=True)
 class Acesso:
-    """Resultado de exigir_permissao: quem pede e em quais contas pode agir neste módulo."""
+    """Resultado de exigir_permissao: quem pede, em qual comunidade e em quais contas pode agir."""
 
     conta: dict  # conta da sessão
+    comunidade: Comunidade  # a do X-Comunidade (variável do RLS já definida)
     modulo: str
-    outras_contas: bool  # marca "exclusivo dono" do perfil neste módulo
+    outras_contas: bool  # marca "exclusivo dono" do papel neste módulo
     conta_escolhida: UUID | None  # ?conta=<id> na URL; None = sem escolha
 
     @property
+    def admin(self) -> bool:
+        """Administrador da comunidade ou da plataforma (substitui o antigo perfil Administrador)."""
+        return self.comunidade.papel == PAPEL_ADMIN or bool(self.conta["administrador_plataforma"])
+
+    @property
     def conta_alvo(self) -> UUID:
-        """Conta em que um cadastro novo é gravado: a escolhida ou a própria."""
-        return self.conta_escolhida or self.conta["id"]
+        """Conta em que um cadastro novo é gravado: a escolhida ou a própria.
+
+        A plataforma numa comunidade em que não participa não tem dados próprios ali: sem ?conta=,
+        422 "Escolha a conta em que vai trabalhar".
+        """
+        if self.conta_escolhida is not None:
+            return self.conta_escolhida
+        if not self.comunidade.participa:
+            from app.servicos import ErroRegra  # servicos importa seguranca; aqui, só na hora
+
+            raise ErroRegra(MSG_ESCOLHA_CONTA)
+        return self.conta["id"]
 
     def pode_agir_na_conta(self, conta_id: UUID) -> bool:
         """Para editar/excluir/detalhar um registro: a conta dele está ao alcance?"""
@@ -201,66 +293,95 @@ class Acesso:
         return self.outras_contas or conta_id == self.conta["id"]
 
     def filtro_conta(self, coluna: str = "conta_id") -> tuple[sql.Composable, tuple]:
-        """Condição WHERE para listagens. Ex.: cond, params = acesso.filtro_conta("o.conta_id")."""
-        identificador = sql.Identifier(*coluna.split("."))
+        """Condição WHERE para listagens, com a conta e a comunidade do pedido.
+
+        Ex.: cond, params = acesso.filtro_conta("o.conta_id") → o.conta_id = %s AND o.comunidade_id = %s.
+        A coluna da comunidade usa o mesmo prefixo da coluna da conta (sem prefixo: comunidade_id).
+        """
+        partes = coluna.split(".")
+        identificador = sql.Identifier(*partes)
+        da_comunidade = sql.SQL("{} = %s").format(sql.Identifier(*partes[:-1], "comunidade_id"))
+        comunidade = (self.comunidade.id,)
         if self.conta_escolhida is not None:
-            return sql.SQL("{} = %s").format(identificador), (self.conta_escolhida,)
-        if self.outras_contas:
-            return sql.SQL("TRUE"), ()
-        return sql.SQL("{} = %s").format(identificador), (self.conta["id"],)
+            conta = (self.conta_escolhida,)
+        elif self.outras_contas:
+            return da_comunidade, comunidade
+        else:
+            conta = (self.conta["id"],)
+        return sql.SQL("{} = %s AND {}").format(identificador, da_comunidade), (*conta, *comunidade)
 
 
-def ler_permissoes(conexao: Conexao, perfil: str, modulo: str) -> dict | None:
+def ler_permissoes(conexao: Conexao, comunidade_id: UUID, papel: str, modulo: str) -> dict | None:
+    """Marcas do papel no módulo, na comunidade (a variável do RLS precisa ser essa comunidade)."""
     with conexao.cursor() as cur:
         cur.execute(
-            "SELECT cadastrar, consultar, editar, excluir, exclusivo_dono FROM permissao_perfil"
-            " WHERE perfil = %s AND modulo = %s",
-            (perfil, modulo),
+            "SELECT cadastrar, consultar, editar, excluir, exclusivo_dono FROM permissao_papel"
+            " WHERE comunidade_id = %s AND papel = %s AND modulo = %s",
+            (comunidade_id, papel, modulo),
         )
         return cur.fetchone()
 
 
-def modulos_da_conta(conexao: Conexao, perfil: str) -> list[str]:
-    """Módulos que o perfil pode consultar, na ordem de MODULOS (o frontend monta o menu com eles)."""
+def modulos_do_papel(conexao: Conexao, comunidade_id: UUID, papel: str) -> list[str]:
+    """Módulos que o papel pode consultar na comunidade, na ordem de MODULOS (menu do frontend).
+
+    Serve também fora de um pedido de dados (login, /auth/eu, várias comunidades seguidas): define
+    a variável do RLS para essa comunidade só durante a leitura e devolve o valor anterior.
+    """
     with conexao.cursor() as cur:
-        cur.execute("SELECT modulo::text AS modulo FROM permissao_perfil WHERE perfil = %s AND consultar", (perfil,))
+        cur.execute("SELECT current_setting('app.comunidade_id', true) AS anterior")
+        anterior = cur.fetchone()["anterior"] or ""
+        definir_comunidade(conexao, comunidade_id)
+        cur.execute(
+            "SELECT modulo::text AS modulo FROM permissao_papel"
+            " WHERE comunidade_id = %s AND papel = %s AND consultar",
+            (comunidade_id, papel),
+        )
         marcados = {linha["modulo"] for linha in cur.fetchall()}
+        # Só no sucesso: com erro, a transação já está abortada e o pedido falha (sem mascarar o erro).
+        cur.execute("SELECT set_config('app.comunidade_id', %s, true)", (anterior,))
     return [m for m in MODULOS if m in marcados]
 
 
 def exigir_permissao(modulo: str, operacao: str):
-    """Dependência das rotas de dados. Devolve um Acesso com o alcance de contas.
+    """Dependência das rotas de dados. Devolve um Acesso com a comunidade e o alcance de contas.
 
     Uso:
         @router.get("/objetos")
         def listar(acesso: Annotated[Acesso, Depends(exigir_permissao("objetos", "consultar"))], ...):
-            cond, params = acesso.filtro_conta("conta_id")
+            cond, params = acesso.filtro_conta("o.conta_id")
 
-    Aceita ?conta=<id> para trabalhar numa conta específica (RN72), o que exige a marca
-    "exclusivo dono" no módulo quando a conta não é a própria.
+    Confere o X-Comunidade (comunidade_atual, que também define a variável do RLS) e lê as marcas
+    do papel na comunidade. Aceita ?conta=<id> para trabalhar numa conta específica (RN72): exige
+    a marca "exclusivo dono" no módulo e participação Aprovada da conta nessa comunidade
+    (senão 404 "Conta não encontrada", sem revelar contas de outras comunidades).
     """
     if modulo not in MODULOS or operacao not in OPERACOES:
         raise ValueError(f"Permissão desconhecida: {modulo}.{operacao}")
 
     def verificar(
         conta: ContaAtual,
+        comunidade: ComunidadeAtual,
         conexao: Annotated[Conexao, Depends(get_conexao)],
         conta_escolhida: Annotated[
             UUID | None, Query(alias="conta", description="Conta em que trabalhar (padrão: a própria)")
         ] = None,
     ) -> Acesso:
-        permissoes = ler_permissoes(conexao, conta["perfil"], modulo)
+        permissoes = ler_permissoes(conexao, comunidade.id, comunidade.papel, modulo)
         if permissoes is None or not permissoes[operacao]:
             raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
-        if conta_escolhida == conta["id"]:
+        if conta_escolhida == conta["id"] and comunidade.participa:
             conta_escolhida = None
         if conta_escolhida is not None:
             if not permissoes["exclusivo_dono"]:
                 raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
             with conexao.cursor() as cur:
-                cur.execute("SELECT 1 FROM conta WHERE id = %s", (conta_escolhida,))
+                cur.execute(
+                    "SELECT 1 FROM participacao WHERE conta_id = %s AND comunidade_id = %s AND situacao = 'Aprovada'",
+                    (conta_escolhida, comunidade.id),
+                )
                 if cur.fetchone() is None:
                     raise HTTPException(status.HTTP_404_NOT_FOUND, MSG_CONTA_NAO_ENCONTRADA)
-        return Acesso(conta, modulo, permissoes["exclusivo_dono"], conta_escolhida)
+        return Acesso(conta, comunidade, modulo, permissoes["exclusivo_dono"], conta_escolhida)
 
     return verificar

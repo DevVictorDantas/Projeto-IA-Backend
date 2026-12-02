@@ -1,7 +1,7 @@
 """Aceite da RN78 (HU16): outras datas não úteis cadastradas pelo dono."""
 
 from conftest import entrar_api
-from test_acervo import emprestar, erro, novo_contato, novo_objeto
+from test_acervo import emprestar, erro, mudar_permissao, novo_contato, novo_objeto
 
 URL = "/configuracoes/datas-nao-uteis"
 
@@ -85,12 +85,8 @@ def test_admin_cadastra_na_conta_escolhida(dono, criar_conta):
     assert admin.get(URL).json()["itens"] == []  # a própria conta do admin continua vazia
 
 
-def test_respeita_as_permissoes_do_perfil(dono, criar_conta):
-    criar_conta("administrador@admin.com", "admin", "admin123", perfil="Administrador")
-    admin = entrar_api("admin", "admin123")
-    marcas = admin.get("/permissoes/Dono").json()
-    marcas["pontos_facultativos"]["cadastrar"] = False
-    admin.put("/permissoes/Dono", json=marcas)
+def test_respeita_as_permissoes_do_papel(dono, banco):
+    mudar_permissao(banco, dono.comunidade_id, "pontos_facultativos", cadastrar=False)  # papel Membro
     assert erro(dono.post(URL, json={"data": "2026-07-09", "nome": "x"}), 403) == "Você não tem permissão para esta ação"
 
 

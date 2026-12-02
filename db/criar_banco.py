@@ -7,8 +7,8 @@ Roda sozinho ao iniciar a API e também pode ser executado à mão, de dentro de
 1. Conecta no banco do CONFIG e aplica db/schema.sql, que cria só os tipos, tabelas e índices que
    faltarem (IF NOT EXISTS): num banco vazio cria tudo; num banco já em uso, só as tabelas novas.
    Nada que já existe é apagado ou alterado.
-2. Cria o primeiro administrador (ADMIN_EMAIL, ADMIN_USERNAME, ADMIN_SENHA) se não houver
-   nenhuma conta de perfil Administrador (RN65).
+2. Cria o primeiro administrador da plataforma (ADMIN_EMAIL, ADMIN_USERNAME, ADMIN_SENHA) se não
+   houver nenhum (RN65), sem participação em comunidade.
 """
 
 import logging
@@ -45,8 +45,10 @@ def criar_tabelas_que_faltam() -> list[str]:
 
 
 def criar_admin_se_faltar() -> bool:
-    """RN65: cria a primeira conta Administrador a partir do .env, se ainda não houver nenhuma."""
-    from app.seguranca import PERFIL_ADMIN, gerar_hash_senha, senha_cabe_no_bcrypt
+    """RN65: cria o primeiro administrador da plataforma a partir do .env, se ainda não houver nenhum.
+    Ele não ganha participação em comunidade: as comunidades são criadas pela plataforma (POST
+    /comunidades), e num banco migrado o antigo Administrador já é da plataforma."""
+    from app.seguranca import gerar_hash_senha, senha_cabe_no_bcrypt
 
     email = os.getenv("ADMIN_EMAIL", "").strip()
     username = os.getenv("ADMIN_USERNAME", "").strip()
@@ -54,7 +56,7 @@ def criar_admin_se_faltar() -> bool:
     conexao = conectar()
     try:
         with conexao, conexao.cursor() as cur:
-            cur.execute("SELECT 1 FROM conta WHERE perfil = %s LIMIT 1", (PERFIL_ADMIN,))
+            cur.execute("SELECT 1 FROM conta WHERE administrador_plataforma LIMIT 1")
             if cur.fetchone():
                 return False
             if not (email and username and senha):
@@ -66,9 +68,11 @@ def criar_admin_se_faltar() -> bool:
             if not senha_cabe_no_bcrypt(senha):
                 log.warning("ADMIN_SENHA precisa ter no máximo 72 caracteres (limite do bcrypt); administrador não criado")
                 return False
+            # perfil fica 'Administrador' só por coerência com bancos antigos; quem vale é administrador_plataforma.
             cur.execute(
-                "INSERT INTO conta (email, username, senha_hash, perfil) VALUES (%s, %s, %s, %s)",
-                (email, username, gerar_hash_senha(senha), PERFIL_ADMIN),
+                "INSERT INTO conta (email, username, senha_hash, perfil, administrador_plataforma)"
+                " VALUES (%s, %s, %s, 'Administrador', true)",
+                (email, username, gerar_hash_senha(senha)),
             )
             return True
     finally:

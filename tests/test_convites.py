@@ -3,20 +3,15 @@ os empréstimos daquele contato. Código de uso único, válido por 7 dias, troc
 
 import re
 
-import pytest
-from fastapi.testclient import TestClient
-
-from app.main import app
 from app.nucleo.convites import ALFABETO, formatar_codigo, gerar_codigo, normalizar_codigo
-from conftest import entrar_api
-from test_acervo import erro, novo_contato
+from conftest import entrar_api, na_comunidade
+from test_acervo import erro, mudar_permissao, novo_contato
 
-cliente = TestClient(app)
 INVALIDO = "Código de convite inválido ou expirado"
 
 
 def conta_contato(criar_conta, username="ana"):
-    criar_conta(f"{username}@exemplo.com", username, "senha-forte-10", perfil="Contato")
+    criar_conta(f"{username}@exemplo.com", username, "senha-forte-10")
     return entrar_api(username, "senha-forte-10")
 
 
@@ -153,7 +148,7 @@ def test_excluir_contato_desfaz_a_ligacao(dono, criar_conta, banco):
     ana = conta_contato(criar_conta)
     usar(ana, convite(dono, contato)["codigo"])
     assert dono.delete(f"/contatos/{contato}").status_code == 204
-    with banco.cursor() as cur:
+    with na_comunidade(banco, dono.comunidade_id) as cur:
         cur.execute("SELECT count(*) AS n FROM contato WHERE conta_ligada_id IS NOT NULL")
         assert cur.fetchone()["n"] == 0
 
@@ -168,50 +163,10 @@ def test_limite_de_tentativas(dono, criar_conta, hoje):
     assert usar(ana, codigo).status_code == 200
 
 
-def test_contato_sem_permissao_de_usar_codigo(dono, criar_conta):
-    criar_conta("administrador@admin.com", "admin", "admin123", perfil="Administrador")
-    admin = entrar_api("admin", "admin123")
-    marcas = admin.get("/permissoes/Contato").json()
-    marcas["peguei_emprestado"]["cadastrar"] = False
-    admin.put("/permissoes/Contato", json=marcas)
+def test_sem_permissao_de_usar_codigo(dono, criar_conta, banco):
+    mudar_permissao(banco, dono.comunidade_id, "peguei_emprestado", cadastrar=False)  # papel Membro
     ana = conta_contato(criar_conta)
     assert usar(ana, "AAAA-AAAA").status_code == 403
-
-
-# --- criar conta com código -------------------------------------------------------------------
-
-NOVA = {"email": "ana@exemplo.com", "username": "ana", "senha": "senha-forte-10", "confirmacao_senha": "senha-forte-10"}
-
-
-def test_criar_conta_com_codigo_ja_liga(dono):
-    contato = novo_contato(dono, "Ana Souza")
-    codigo = convite(dono, contato)["codigo"]
-    resposta = cliente.post("/auth/criar-conta", json={**NOVA, "tipo": "peguei_emprestado", "codigo_convite": codigo})
-    assert resposta.status_code == 201, resposta.json()
-    assert resposta.json()["perfil"] == "Contato"
-    assert dono.get(f"/contatos/{contato}").json()["usa_o_sistema"] is True
-
-
-def test_criar_conta_com_codigo_invalido_nada_e_salvo(dono):
-    resposta = cliente.post(
-        "/auth/criar-conta",
-        json={**NOVA, "senha": "curta", "confirmacao_senha": "curta", "tipo": "peguei_emprestado", "codigo_convite": "ZZZZ-ZZZZ"},
-    )
-    assert resposta.status_code == 422
-    assert resposta.json()["erros"] == ["A senha deve ter pelo menos 8 caracteres", INVALIDO]
-    assert cliente.post("/auth/entrar", json={"login": "ana", "senha": "curta"}).status_code == 401
-
-
-def test_criar_conta_codigo_vazio_e_ignorado(banco):
-    resposta = cliente.post("/auth/criar-conta", json={**NOVA, "tipo": "peguei_emprestado", "codigo_convite": "  "})
-    assert resposta.status_code == 201
-
-
-@pytest.mark.parametrize("codigo", ["ABCD-EFGH", "X"])
-def test_criar_conta_sou_dono_nao_aceita_codigo(banco, codigo):
-    resposta = cliente.post("/auth/criar-conta", json={**NOVA, "tipo": "dono", "codigo_convite": codigo})
-    assert resposta.status_code == 422
-    assert resposta.json()["detail"] == "Dados inválidos"
 
 
 def test_ip_atras_do_proxy(monkeypatch):

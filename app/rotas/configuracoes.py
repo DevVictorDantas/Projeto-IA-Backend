@@ -13,7 +13,7 @@ from app.db import get_conexao
 from app.nucleo.datas import fmt, hoje_brasilia, pontos_facultativos
 from app.nucleo.validacoes import ler_data, texto, validar_data_nao_util, validar_nome_justificativa
 from app.seguranca import Acesso, exigir_permissao
-from app.servicos import ErroRegra, momento_atual, recusar_se
+from app.servicos import PONTOS_PADRAO, ErroRegra, momento_atual, recusar_se
 
 router = APIRouter(prefix="/configuracoes", tags=["configurações"])
 
@@ -33,15 +33,22 @@ class PontosEscolhidos(BaseModel):
     corpus_christi: bool
 
 
-def _resposta(cur, conta_id: UUID, ano: int) -> dict:
+def _resposta(cur, conta_id: UUID, comunidade_id: UUID, ano: int) -> dict:
     """Pontos da conta no ano: marcado ou não (RN57), nome e justificativa do dono e as datas do ano
-    (as editadas pelo dono para esse ano ou, sem edição, as calculadas, RN25). Tudo é da conta:
-    o ajuste de um dono não muda o de outro (RN03)."""
-    cur.execute(SQL_LER, (conta_id,))
-    marcas = cur.fetchone()
-    cur.execute("SELECT chave, nome, justificativa FROM ponto_facultativo_ajuste WHERE conta_id = %s", (conta_id,))
+    (as editadas pelo dono para esse ano ou, sem edição, as calculadas, RN25). Tudo é da conta e da
+    comunidade: o ajuste de um dono não muda o de outro (RN03), nem o do mesmo dono em outra
+    comunidade (RN97). As marcas moram na participação."""
+    cur.execute(SQL_LER, (conta_id, comunidade_id))
+    marcas = cur.fetchone() or PONTOS_PADRAO
+    cur.execute(
+        "SELECT chave, nome, justificativa FROM ponto_facultativo_ajuste WHERE conta_id = %s AND comunidade_id = %s",
+        (conta_id, comunidade_id),
+    )
     ajustes = {linha["chave"]: linha for linha in cur.fetchall()}
-    cur.execute("SELECT chave, datas FROM ponto_facultativo_data WHERE conta_id = %s AND ano = %s", (conta_id, ano))
+    cur.execute(
+        "SELECT chave, datas FROM ponto_facultativo_data WHERE conta_id = %s AND comunidade_id = %s AND ano = %s",
+        (conta_id, comunidade_id, ano),
+    )
     editadas = {linha["chave"]: linha["datas"] for linha in cur.fetchall()}
     calculadas = pontos_facultativos(ano)
     pontos = []
@@ -63,7 +70,8 @@ def _resposta(cur, conta_id: UUID, ano: int) -> dict:
 
 
 SQL_LER = (
-    "SELECT carnaval_nao_util, cinzas_nao_util, corpus_christi_nao_util FROM conta WHERE id = %s"
+    "SELECT carnaval_nao_util, cinzas_nao_util, corpus_christi_nao_util FROM participacao"
+    " WHERE conta_id = %s AND comunidade_id = %s"
 )
 
 
@@ -75,7 +83,7 @@ def ler(
 ) -> dict:
     """Escolha da conta (a própria ou a escolhida com ?conta=). Conta nova: sugestão da RN58."""
     with conexao.cursor() as cur:
-        return _resposta(cur, acesso.conta_alvo, hoje_brasilia(agora).year)
+        return _resposta(cur, acesso.conta_alvo, acesso.comunidade.id, hoje_brasilia(agora).year)
 
 
 @router.put("/pontos-facultativos")
@@ -90,10 +98,11 @@ def salvar(
     são configuráveis (RN57)."""
     with conexao.cursor() as cur:
         cur.execute(
-            "UPDATE conta SET carnaval_nao_util = %s, cinzas_nao_util = %s, corpus_christi_nao_util = %s WHERE id = %s",
-            (escolha.carnaval, escolha.cinzas, escolha.corpus_christi, acesso.conta_alvo),
+            "UPDATE participacao SET carnaval_nao_util = %s, cinzas_nao_util = %s, corpus_christi_nao_util = %s"
+            " WHERE conta_id = %s AND comunidade_id = %s",
+            (escolha.carnaval, escolha.cinzas, escolha.corpus_christi, acesso.conta_alvo, acesso.comunidade.id),
         )
-        return _resposta(cur, acesso.conta_alvo, hoje_brasilia(agora).year)
+        return _resposta(cur, acesso.conta_alvo, acesso.comunidade.id, hoje_brasilia(agora).year)
 
 
 class AjustePonto(BaseModel):
@@ -140,29 +149,33 @@ def ajustar_ponto(
     erros_datas, datas = _erros_datas_ponto(dados.datas, ano, len(calculadas))
     recusar_se(validar_nome_justificativa(dados.nome, dados.justificativa) + erros_datas)
     nome, justificativa = texto(dados.nome), texto(dados.justificativa) or None
-    conta_id = acesso.conta_alvo
+    conta_id, comunidade_id = acesso.conta_alvo, acesso.comunidade.id
     with conexao.cursor() as cur:
+        # comunidade_id dos INSERTs vem do DEFAULT (a variável do RLS); a chave primária inclui a comunidade
         if nome == ROTULOS[chave] and justificativa is None:
-            cur.execute("DELETE FROM ponto_facultativo_ajuste WHERE conta_id = %s AND chave = %s", (conta_id, chave))
+            cur.execute(
+                "DELETE FROM ponto_facultativo_ajuste WHERE conta_id = %s AND comunidade_id = %s AND chave = %s",
+                (conta_id, comunidade_id, chave),
+            )
         else:
             cur.execute(
                 "INSERT INTO ponto_facultativo_ajuste (conta_id, chave, nome, justificativa) VALUES (%s, %s, %s, %s)"
-                " ON CONFLICT (conta_id, chave) DO UPDATE SET nome = EXCLUDED.nome,"
+                " ON CONFLICT (comunidade_id, conta_id, chave) DO UPDATE SET nome = EXCLUDED.nome,"
                 " justificativa = EXCLUDED.justificativa",
                 (conta_id, chave, nome, justificativa),
             )
         if tuple(datas) == calculadas:
             cur.execute(
-                "DELETE FROM ponto_facultativo_data WHERE conta_id = %s AND chave = %s AND ano = %s",
-                (conta_id, chave, ano),
+                "DELETE FROM ponto_facultativo_data WHERE conta_id = %s AND comunidade_id = %s AND chave = %s AND ano = %s",
+                (conta_id, comunidade_id, chave, ano),
             )
         else:
             cur.execute(
                 "INSERT INTO ponto_facultativo_data (conta_id, chave, ano, datas) VALUES (%s, %s, %s, %s)"
-                " ON CONFLICT (conta_id, chave, ano) DO UPDATE SET datas = EXCLUDED.datas",
+                " ON CONFLICT (comunidade_id, conta_id, chave, ano) DO UPDATE SET datas = EXCLUDED.datas",
                 (conta_id, chave, ano, datas),
             )
-        return _resposta(cur, conta_id, ano)
+        return _resposta(cur, conta_id, comunidade_id, ano)
 
 
 # ---------- RN78 — outras datas não úteis ----------
@@ -192,19 +205,19 @@ def _valores(dados: DadosDataNaoUtil) -> tuple:
     return inicio, (fim if fim and fim > inicio else None), texto(dados.nome), texto(dados.justificativa) or None
 
 
-def _recusar_sobreposicao(cur, conta_id: UUID, inicio, fim, sem_id: UUID | None = None) -> None:
-    """Nenhum dia pode estar em duas datas/períodos da conta."""
+def _recusar_sobreposicao(cur, conta_id: UUID, comunidade_id: UUID, inicio, fim, sem_id: UUID | None = None) -> None:
+    """Nenhum dia pode estar em duas datas/períodos da conta na comunidade."""
     cur.execute(
-        "SELECT 1 FROM data_nao_util WHERE conta_id = %s AND id IS DISTINCT FROM %s"
+        "SELECT 1 FROM data_nao_util WHERE conta_id = %s AND comunidade_id = %s AND id IS DISTINCT FROM %s"
         " AND daterange(data, coalesce(data_fim, data), '[]') && daterange(%s, %s, '[]')",
-        (conta_id, sem_id, inicio, fim or inicio),
+        (conta_id, comunidade_id, sem_id, inicio, fim or inicio),
     )
     if cur.fetchone():
         raise ErroRegra(MSG_PERIODO_REPETIDO if fim else MSG_DATA_REPETIDA, status.HTTP_409_CONFLICT)
 
 
 def _gravar(cur, comando: str, params: tuple) -> dict:
-    """INSERT/UPDATE ... RETURNING; a data repetida na conta vira 409 (índice data_nao_util_unica)."""
+    """INSERT/UPDATE ... RETURNING; a data repetida na conta vira 409 (índice data_nao_util_unica_comunidade)."""
     try:
         cur.execute(comando, params)
     except errors.UniqueViolation:  # a requisição inteira é desfeita (get_conexao)
@@ -213,7 +226,10 @@ def _gravar(cur, comando: str, params: tuple) -> dict:
 
 
 def _buscar_data(cur, data_id: UUID, acesso: Acesso) -> dict:
-    cur.execute("SELECT id, conta_id, data, data_fim, nome, justificativa FROM data_nao_util WHERE id = %s", (data_id,))
+    cur.execute(
+        "SELECT id, conta_id, data, data_fim, nome, justificativa FROM data_nao_util WHERE id = %s AND comunidade_id = %s",
+        (data_id, acesso.comunidade.id),
+    )
     linha = cur.fetchone()
     if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
         raise ErroRegra(MSG_DATA_NAO_ENCONTRADA, status.HTTP_404_NOT_FOUND)
@@ -228,8 +244,9 @@ def listar_datas(
     """Datas da conta (a própria ou a escolhida com ?conta=), da mais antiga para a mais nova."""
     with conexao.cursor() as cur:
         cur.execute(
-            "SELECT id, conta_id, data, data_fim, nome, justificativa FROM data_nao_util WHERE conta_id = %s ORDER BY data",
-            (acesso.conta_alvo,),
+            "SELECT id, conta_id, data, data_fim, nome, justificativa FROM data_nao_util"
+            " WHERE conta_id = %s AND comunidade_id = %s ORDER BY data",
+            (acesso.conta_alvo, acesso.comunidade.id),
         )
         itens = [_data_saida(linha) for linha in cur.fetchall()]
     return {"itens": itens, "mensagem": None if itens else MSG_SEM_DATAS}
@@ -244,7 +261,7 @@ def cadastrar_data(
     """RN78 — vale na hora para os empréstimos em aberto (RN59)."""
     data, data_fim, nome, justificativa = _valores(dados)
     with conexao.cursor() as cur:
-        _recusar_sobreposicao(cur, acesso.conta_alvo, data, data_fim)
+        _recusar_sobreposicao(cur, acesso.conta_alvo, acesso.comunidade.id, data, data_fim)
         return _gravar(
             cur,
             "INSERT INTO data_nao_util (conta_id, data, data_fim, nome, justificativa) VALUES (%s, %s, %s, %s, %s)"
@@ -263,7 +280,7 @@ def editar_data(
     with conexao.cursor() as cur:
         atual = _buscar_data(cur, data_id, acesso)
         data, data_fim, nome, justificativa = _valores(dados)
-        _recusar_sobreposicao(cur, atual["conta_id"], data, data_fim, sem_id=data_id)
+        _recusar_sobreposicao(cur, atual["conta_id"], acesso.comunidade.id, data, data_fim, sem_id=data_id)
         return _gravar(
             cur,
             "UPDATE data_nao_util SET data = %s, data_fim = %s, nome = %s, justificativa = %s WHERE id = %s"

@@ -13,7 +13,19 @@ from fastapi.responses import JSONResponse
 from psycopg2.extensions import connection as Conexao
 
 from app.db import get_conexao
-from app.rotas import auth, configuracoes, contas, contatos, emprestimos, objetos, painel, peguei_emprestado, permissoes
+from app.rotas import (
+    auth,
+    comunidades,
+    configuracoes,
+    contas,
+    contatos,
+    emprestimos,
+    objetos,
+    painel,
+    participacoes,
+    peguei_emprestado,
+    permissoes,
+)
 from app.seguranca import CABECALHO_EXPIRA_EM, CABECALHO_TOKEN
 from app.nucleo.imagens import MSG_TAMANHO_FOTO, TAMANHO_MAXIMO_FOTO
 from app.servicos import ErroRegra
@@ -83,10 +95,12 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGENS_FRONTEND,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Comunidade"],
     expose_headers=[CABECALHO_TOKEN, CABECALHO_EXPIRA_EM],
 )
 app.include_router(auth.router)
+app.include_router(participacoes.router)  # antes de comunidades: GET /comunidades/busca (pública)
+app.include_router(comunidades.router)
 app.include_router(contas.router)
 app.include_router(permissoes.router)
 app.include_router(painel.router)

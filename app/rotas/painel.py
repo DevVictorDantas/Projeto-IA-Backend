@@ -34,7 +34,10 @@ def painel(
     conexao: Annotated[Conexao, Depends(get_conexao)],
     agora: Annotated[datetime, Depends(momento_atual)],
 ) -> dict:
-    """Calculado no momento do pedido (RN44): só empréstimos em aberto entram (RN47, RN49)."""
+    """Calculado no momento do pedido (RN44): só empréstimos em aberto entram (RN47, RN49).
+
+    Para o administrador da comunidade (ou da plataforma), cadastros_pendentes = participações
+    Pendentes na comunidade do pedido (RN100); para os demais, 0."""
     hoje = hoje_brasilia(agora)
     condicao, params = acesso.filtro_conta("e.conta_id")
     with conexao.cursor() as cur:
@@ -48,7 +51,14 @@ def painel(
             params,
         )
         linhas = cur.fetchall()
-        confs = confs_das_contas(cur, (linha["conta_id"] for linha in linhas))
+        confs = confs_das_contas(cur, (linha["conta_id"] for linha in linhas), acesso.comunidade.id)
+        pendentes = 0
+        if acesso.admin:  # RN100: cadastros aguardando aprovação na comunidade
+            cur.execute(
+                "SELECT count(*) AS n FROM participacao WHERE comunidade_id = %s AND situacao = 'Pendente'",
+                (acesso.comunidade.id,),
+            )
+            pendentes = cur.fetchone()["n"]
 
     breve, atrasados = [], []
     for linha in linhas:
@@ -70,4 +80,5 @@ def painel(
         "hoje": hoje,
         "vencem_em_breve": {"itens": breve, "mensagem": None if breve else MSG_SEM_BREVE},
         "atrasados": {"itens": atrasados, "mensagem": None if atrasados else MSG_SEM_ATRASO},
+        "cadastros_pendentes": pendentes,  # 0 para quem não é administrador da comunidade
     }

@@ -4,7 +4,10 @@ from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
+import psycopg2
+from fastapi import HTTPException, status
 from psycopg2 import sql
+from psycopg2.extensions import connection as Conexao
 
 from app.nucleo.datas import (
     DatasEmprestimo,
@@ -15,6 +18,7 @@ from app.nucleo.datas import (
     situacao,
     texto_prazo,
 )
+from app.seguranca import gerar_hash_senha
 
 CONTATO_REMOVIDO = "Contato removido"  # RN54
 TEXTO_REMOVIDO = "Texto removido junto com o contato"  # RN55
@@ -43,34 +47,89 @@ def recusar_se(erros: list[str], status_code: int = 422) -> None:
 # ---------- pontos facultativos (RN57) e outras datas não úteis (RN78) por conta ----------
 
 
-def confs_das_contas(cur, conta_ids: Iterable[UUID]) -> dict[UUID, PontosFacultativos]:
+# Padrão de quem não tem participação na comunidade (mesmos padrões da tabela participacao).
+PONTOS_PADRAO = {"carnaval_nao_util": True, "cinzas_nao_util": False, "corpus_christi_nao_util": True}
+
+
+def confs_das_contas(cur, conta_ids: Iterable[UUID], comunidade_id: UUID) -> dict[UUID, PontosFacultativos]:
+    """Calendário de cada conta NA COMUNIDADE (RN57, RN78, RN97).
+
+    Os 3 pontos facultativos vêm da participação da conta na comunidade; as outras datas não
+    úteis e as datas de ponto editadas já vêm filtradas pelo RLS, e o filtro por comunidade_id
+    fica também no código (as duas camadas). Conta sem participação usa os padrões.
+    """
     ids = list({*conta_ids})
     if not ids:
         return {}
     cur.execute(
-        "SELECT id, carnaval_nao_util, cinzas_nao_util, corpus_christi_nao_util FROM conta WHERE id = ANY(%s)",
-        (ids,),
+        "SELECT conta_id, carnaval_nao_util, cinzas_nao_util, corpus_christi_nao_util FROM participacao"
+        " WHERE comunidade_id = %s AND conta_id = ANY(%s)",
+        (comunidade_id, ids),
     )
-    contas = cur.fetchall()
-    cur.execute("SELECT conta_id, data, data_fim FROM data_nao_util WHERE conta_id = ANY(%s)", (ids,))  # RN78
+    pontos = {linha["conta_id"]: linha for linha in cur.fetchall()}
+    cur.execute(  # RN78
+        "SELECT conta_id, data, data_fim FROM data_nao_util WHERE comunidade_id = %s AND conta_id = ANY(%s)",
+        (comunidade_id, ids),
+    )
     outras: dict[UUID, set] = {}
     for linha in cur.fetchall():  # período: todos os dias, da data inicial à final
         dias_do_periodo = ((linha["data_fim"] or linha["data"]) - linha["data"]).days + 1
         outras.setdefault(linha["conta_id"], set()).update(linha["data"] + timedelta(days=n) for n in range(dias_do_periodo))
-    cur.execute("SELECT conta_id, chave, ano, datas FROM ponto_facultativo_data WHERE conta_id = ANY(%s)", (ids,))
+    cur.execute(
+        "SELECT conta_id, chave, ano, datas FROM ponto_facultativo_data WHERE comunidade_id = %s AND conta_id = ANY(%s)",
+        (comunidade_id, ids),
+    )
     editadas: dict[UUID, dict] = {}  # RN57: datas de ponto editadas para um ano
     for linha in cur.fetchall():
         editadas.setdefault(linha["conta_id"], {})[(linha["chave"], linha["ano"])] = tuple(linha["datas"])
-    return {
-        linha["id"]: PontosFacultativos(
+    confs = {}
+    for conta_id in ids:
+        linha = pontos.get(conta_id, PONTOS_PADRAO)
+        confs[conta_id] = PontosFacultativos(
             carnaval=linha["carnaval_nao_util"],
             cinzas=linha["cinzas_nao_util"],
             corpus_christi=linha["corpus_christi_nao_util"],
-            outras_datas=frozenset(outras.get(linha["id"], ())),
-            datas_editadas=editadas.get(linha["id"], {}),
+            outras_datas=frozenset(outras.get(conta_id, ())),
+            datas_editadas=editadas.get(conta_id, {}),
         )
-        for linha in contas
-    }
+    return confs
+
+
+# ---------- conta e participação (usadas por criar conta, contas, comunidades e participações) ----------
+
+MSG_EMAIL_USADO = "Já existe uma conta com este e-mail"  # RN02
+MSG_USERNAME_USADO = "Já existe uma conta com este nome de usuário"  # RN74
+
+
+def gravar_conta(conexao: Conexao, email: str, username: str, senha: str) -> dict:
+    """Grava só a conta, já validada (ativa, RN66). E-mail ou usuário repetido vira 409 com a
+    mensagem da espec. A participação é gravada à parte (gravar_participacao)."""
+    try:
+        with conexao.cursor() as cur:
+            cur.execute(
+                "INSERT INTO conta (email, username, senha_hash) VALUES (%s, %s, %s)"
+                " RETURNING id, email, username, ativa, administrador_plataforma, criado_em",
+                (email, username, gerar_hash_senha(senha)),
+            )
+            return cur.fetchone()
+    except psycopg2.errors.UniqueViolation as erro:
+        # O índice único do banco é a garantia final, inclusive com dois cadastros ao mesmo tempo.
+        if erro.diag.constraint_name == "conta_username_unico":
+            raise HTTPException(status.HTTP_409_CONFLICT, MSG_USERNAME_USADO) from None
+        raise HTTPException(status.HTTP_409_CONFLICT, MSG_EMAIL_USADO) from None
+
+
+def gravar_participacao(conexao: Conexao, conta_id: UUID, comunidade_id: UUID, papel: str, situacao: str) -> dict:
+    """Grava a participação da conta na comunidade (Pendente, Aprovada ou Suspensa). Fora do
+    Pendente, a decisão fica datada (decidido_em)."""
+    with conexao.cursor() as cur:
+        cur.execute(
+            "INSERT INTO participacao (conta_id, comunidade_id, papel, situacao, decidido_em)"
+            " VALUES (%s, %s, %s, %s, CASE WHEN %s <> 'Pendente' THEN now() END)"
+            " RETURNING id, conta_id, comunidade_id, papel::text AS papel, situacao::text AS situacao, pedido_em",
+            (conta_id, comunidade_id, papel, situacao, situacao),
+        )
+        return cur.fetchone()
 
 
 # ---------- empréstimo ----------

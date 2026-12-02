@@ -1,14 +1,19 @@
-"""RN01 — só a tela de entrar fica aberta: no servidor, o login (POST /auth/entrar) e o criar conta
-acessado a partir dela (POST /auth/criar-conta, RN77). /saude só diz se a API e o banco estão no ar,
-sem nenhum dado. Toda outra rota exige login; uma rota nova sem proteção faz este teste falhar."""
+"""RN01 — só a tela de entrar fica aberta: no servidor, o login (POST /auth/entrar), o criar conta
+acessado a partir dela (POST /auth/criar-conta, RN77) e a busca de comunidades que ele usa
+(GET /comunidades/busca, só id e nome das ativas, RN96). /saude só diz se a API e o banco estão no
+ar, sem nenhum dado. Toda outra rota exige login; uma rota nova sem proteção faz este teste falhar."""
 
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from app.main import app
 
-ROTAS_PUBLICAS = {("POST", "/auth/entrar"), ("POST", "/auth/criar-conta"), ("GET", "/saude")}
-PROTECOES = {"conta_atual", "exigir_admin", "verificar"}  # verificar = exigir_permissao(modulo, operacao)
+ROTAS_PUBLICAS = {
+    ("POST", "/auth/entrar"), ("POST", "/auth/criar-conta"), ("GET", "/saude"), ("GET", "/comunidades/busca"),
+}
+# exigir_plataforma e exigir_admin_comunidade também dependem de conta_atual; ficam aqui pelo nome,
+# para a lista mostrar todas as proteções em uso. verificar = exigir_permissao(modulo, operacao).
+PROTECOES = {"conta_atual", "exigir_plataforma", "exigir_admin_comunidade", "comunidade_atual", "verificar"}
 
 
 def _dependencias(dependant) -> set[str]:
@@ -27,7 +32,7 @@ def _rotas() -> list[APIRoute]:
     return rotas
 
 
-def test_so_login_criar_conta_e_saude_sao_publicas():
+def test_so_login_criar_conta_busca_e_saude_sao_publicas():
     publicas = {
         (metodo, r.path)
         for r in _rotas()

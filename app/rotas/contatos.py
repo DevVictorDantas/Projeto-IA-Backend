@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
+import psycopg2
 from fastapi import APIRouter, Depends, status
 from psycopg2 import sql
 from psycopg2.extensions import connection as Conexao
@@ -13,7 +14,7 @@ from app.db import get_conexao
 from app.nucleo.convites import formatar_codigo, gerar_codigo
 from app.nucleo.datas import Situacao, fmt, hoje_brasilia, situacao
 from app.nucleo.validacoes import texto, validar_contato
-from app.seguranca import PERFIL_ADMIN, Acesso, exigir_permissao
+from app.seguranca import Acesso, exigir_permissao
 from app.servicos import TEXTOS_LIVRES, ErroRegra, confs_das_contas, datas_de, momento_atual, recusar_se
 
 router = APIRouter(prefix="/contatos", tags=["contatos"])
@@ -59,7 +60,7 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
     if not contatos:
         return []
     hoje = hoje_brasilia(agora)
-    admin = acesso.conta["perfil"] == PERFIL_ADMIN
+    admin = acesso.admin  # administrador da comunidade ou da plataforma
     ids = [c["id"] for c in contatos]
     cur.execute(
         "SELECT c.id, c.conta_ligada_id IS NOT NULL AS ligado, cl.username AS conta_ligada, cv.codigo, cv.expira_em"
@@ -74,7 +75,7 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
         (ids,),
     )
     emprestimos = cur.fetchall()
-    confs = confs_das_contas(cur, (c["conta_id"] for c in contatos))
+    confs = confs_das_contas(cur, (c["conta_id"] for c in contatos), acesso.comunidade.id)
     resumo = {i: {"abertos": 0, "encerrados": 0, "atrasado": False} for i in ids}
     for e in emprestimos:
         r = resumo[e["contato_id"]]
@@ -113,7 +114,11 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
 
 
 def _buscar(cur, contato_id: UUID, acesso: Acesso) -> dict:
-    cur.execute("SELECT id, conta_id, nome, telefone, email, observacao FROM contato WHERE id = %s", (contato_id,))
+    """Contato ao alcance de quem pede; de outra conta ou de outra comunidade = inexistente (RN03, RN99)."""
+    cur.execute(
+        "SELECT id, conta_id, nome, telefone, email, observacao FROM contato WHERE id = %s AND comunidade_id = %s",
+        (contato_id, acesso.comunidade.id),
+    )
     linha = cur.fetchone()
     if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
         raise ErroRegra(MSG_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
@@ -225,6 +230,34 @@ def excluir(
 # ---------- convite: quem pegou emprestado passa a usar o sistema ----------
 
 
+TENTATIVAS_CODIGO = 5
+
+
+def _gravar_convite(cur, contato_id: UUID, expira_em: datetime) -> str:
+    """Grava (ou troca) o código do contato e devolve o código gravado.
+
+    O código é único entre TODAS as comunidades, mas o RLS esconde os das outras: não dá para
+    conferir antes se um código já existe. Por isso grava direto e, se o índice único recusar
+    (raríssimo: 31^8 combinações), desfaz só essa tentativa (savepoint) e sorteia outro.
+    """
+    for _ in range(TENTATIVAS_CODIGO):
+        codigo = gerar_codigo()
+        cur.execute("SAVEPOINT gravar_convite")
+        try:
+            cur.execute(
+                "INSERT INTO convite_contato (contato_id, codigo, expira_em) VALUES (%s, %s, %s)"
+                " ON CONFLICT (contato_id) DO UPDATE SET codigo = EXCLUDED.codigo, expira_em = EXCLUDED.expira_em,"
+                " criado_em = now()",
+                (contato_id, codigo, expira_em),
+            )
+        except psycopg2.errors.UniqueViolation:
+            cur.execute("ROLLBACK TO SAVEPOINT gravar_convite")
+            continue
+        cur.execute("RELEASE SAVEPOINT gravar_convite")
+        return codigo
+    raise RuntimeError("Não foi possível gerar um código de convite único")
+
+
 @router.post("/{contato_id}/convite")
 def gerar_convite(
     contato_id: UUID,
@@ -238,18 +271,8 @@ def gerar_convite(
         cur.execute("SELECT conta_ligada_id FROM contato WHERE id = %s FOR UPDATE", (contato_id,))
         if cur.fetchone()["conta_ligada_id"] is not None:
             raise ErroRegra(MSG_JA_USA, status.HTTP_409_CONFLICT)
-        while True:  # código repetido é raríssimo (31^8 combinações); se acontecer, sorteia outro
-            codigo = gerar_codigo()
-            cur.execute("SELECT 1 FROM convite_contato WHERE codigo = %s", (codigo,))
-            if cur.fetchone() is None:
-                break
         expira_em = agora + VALIDADE_CONVITE
-        cur.execute(
-            "INSERT INTO convite_contato (contato_id, codigo, expira_em) VALUES (%s, %s, %s)"
-            " ON CONFLICT (contato_id) DO UPDATE SET codigo = EXCLUDED.codigo, expira_em = EXCLUDED.expira_em,"
-            " criado_em = now()",
-            (contato_id, codigo, expira_em),
-        )
+        codigo = _gravar_convite(cur, contato_id, expira_em)
         cur.execute("SELECT username FROM conta WHERE id = %s", (contato["conta_id"],))
         dono = cur.fetchone()["username"]
     exibido = formatar_codigo(codigo)

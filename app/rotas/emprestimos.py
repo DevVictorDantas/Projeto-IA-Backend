@@ -209,27 +209,32 @@ def _uuid(valor: Any) -> UUID | None:
         return None
 
 
-def _conf(cur, conta_id: UUID) -> PontosFacultativos:
-    return confs_das_contas(cur, [conta_id])[conta_id]
+def _conf(cur, conta_id: UUID, comunidade_id: UUID) -> PontosFacultativos:
+    """Calendário da conta na comunidade do pedido (RN57, RN78, RN97)."""
+    return confs_das_contas(cur, [conta_id], comunidade_id)[conta_id]
 
 
 def _buscar(cur, emprestimo_id: UUID, acesso: Acesso, travar: bool = False) -> dict:
-    """Empréstimo ao alcance de quem pede; outra conta = inexistente (RN03)."""
-    cur.execute(consulta(SQL_EMPRESTIMOS, "e.id = %s", " FOR UPDATE OF e" if travar else ""), (emprestimo_id,))
+    """Empréstimo ao alcance de quem pede; outra conta ou outra comunidade = inexistente (RN03, RN99)."""
+    cur.execute(
+        consulta(SQL_EMPRESTIMOS, "e.id = %s AND e.comunidade_id = %s", " FOR UPDATE OF e" if travar else ""),
+        (emprestimo_id, acesso.comunidade.id),
+    )
     linha = cur.fetchone()
     if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
         raise ErroRegra(MSG_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
     return linha
 
 
-def _recarregar(cur, emprestimo_id: UUID, hoje: date) -> dict:
-    cur.execute(consulta(SQL_EMPRESTIMOS, "e.id = %s"), (emprestimo_id,))
+def _recarregar(cur, emprestimo_id: UUID, hoje: date, comunidade_id: UUID) -> dict:
+    cur.execute(consulta(SQL_EMPRESTIMOS, "e.id = %s AND e.comunidade_id = %s"), (emprestimo_id, comunidade_id))
     linha = cur.fetchone()
-    return _item(linha, hoje, _conf(cur, linha["conta_id"]))
+    return _item(linha, hoje, _conf(cur, linha["conta_id"], comunidade_id))
 
 
 def _contato_tem_atraso(cur, contato_id: UUID, hoje: date, conf: PontosFacultativos) -> bool:
-    """RN20 — algum empréstimo em aberto do contato está atrasado?"""
+    """RN20 — algum empréstimo em aberto do contato está atrasado? (O contato é de uma comunidade só:
+    o atraso com um contato de mesmo nome em outra comunidade não conta.)"""
     cur.execute(
         "SELECT data_emprestimo, data_limite, encerramento FROM emprestimo"
         " WHERE contato_id = %s AND encerramento IS NULL",
@@ -264,7 +269,7 @@ def listar(
     with conexao.cursor() as cur:
         cur.execute(consulta(SQL_EMPRESTIMOS, condicao, " ORDER BY e.data_limite, e.criado_em"), params)
         linhas = cur.fetchall()
-        confs = confs_das_contas(cur, (linha["conta_id"] for linha in linhas))
+        confs = confs_das_contas(cur, (linha["conta_id"] for linha in linhas), acesso.comunidade.id)
     itens = [_item(linha, hoje, confs[linha["conta_id"]]) for linha in linhas]
     itens = [i for i in itens if i["situacao_filtro"] in filtros]
     return {"filtros": filtros, "itens": itens, "mensagem": None if itens else MSG_LISTA_VAZIA}
@@ -291,7 +296,9 @@ def opcoes(
         cur.execute(sql.SQL("SELECT id, conta_id, nome FROM contato WHERE {} ORDER BY lower(nome)").format(condicao_c),
                     params_c)
         linhas_c = cur.fetchall()
-        confs = confs_das_contas(cur, [*(o["conta_id"] for o in linhas_o), *(c["conta_id"] for c in linhas_c)])
+        confs = confs_das_contas(
+            cur, [*(o["conta_id"] for o in linhas_o), *(c["conta_id"] for c in linhas_c)], acesso.comunidade.id
+        )
         objetos = [objeto_com_status(o, hoje, confs[o["conta_id"]]) for o in linhas_o]
         contatos = []
         for c in linhas_c:
@@ -335,8 +342,8 @@ def previa(
         return {"data_limite": None, "texto": None}
     limite = inicio + timedelta(days=prazo)  # RN18
     with conexao.cursor() as cur:
-        conf = _conf(cur, acesso.conta_alvo)
-    emp =DatasEmprestimo(data_emprestimo=inicio, data_limite=limite)
+        conf = _conf(cur, acesso.conta_alvo, acesso.comunidade.id)
+    emp = DatasEmprestimo(data_emprestimo=inicio, data_limite=limite)
     return {"data_limite": limite, "texto": f"Data limite: {fmt(limite)} — {texto_prazo(emp, hoje, conf)}"}
 
 
@@ -355,15 +362,21 @@ def registrar(
         objeto = None
         if objeto_id is not None:
             # trava o objeto: dois registros ao mesmo tempo não passam da RN05
-            cur.execute(consulta(SQL_OBJETOS_COM_STATUS, "o.id = %s", " FOR UPDATE OF o"), (objeto_id,))
+            cur.execute(
+                consulta(SQL_OBJETOS_COM_STATUS, "o.id = %s AND o.comunidade_id = %s", " FOR UPDATE OF o"),
+                (objeto_id, acesso.comunidade.id),
+            )
             linha = cur.fetchone()
             if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
                 raise ErroRegra(MSG_OBJETO_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
-            conf = _conf(cur, linha["conta_id"])
+            conf = _conf(cur, linha["conta_id"], acesso.comunidade.id)
             objeto = objeto_com_status(linha, hoje, conf)
         contato = None
         if contato_id is not None:
-            cur.execute("SELECT id, conta_id, nome FROM contato WHERE id = %s FOR UPDATE", (contato_id,))  # RN20 sem corrida
+            cur.execute(  # FOR UPDATE: RN20 sem corrida
+                "SELECT id, conta_id, nome FROM contato WHERE id = %s AND comunidade_id = %s FOR UPDATE",
+                (contato_id, acesso.comunidade.id),
+            )
             contato = cur.fetchone()
             if contato is None or not acesso.pode_agir_na_conta(contato["conta_id"]):
                 raise ErroRegra(MSG_CONTATO_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
@@ -378,7 +391,7 @@ def registrar(
             )
             ultima_devolucao = cur.fetchone()["d"]  # RN16
         if contato:
-            conf_contato = _conf(cur, contato["conta_id"])
+            conf_contato = _conf(cur, contato["conta_id"], acesso.comunidade.id)
             contato_atrasado = _contato_tem_atraso(cur, contato_id, hoje, conf_contato)  # RN20
         ctx = ContextoEmprestimo(
             hoje=hoje,
@@ -408,7 +421,7 @@ def registrar(
             )
         except psycopg2.errors.UniqueViolation:
             raise ErroRegra("Este objeto não está disponível para empréstimo") from None  # RN05
-        return _recarregar(cur, cur.fetchone()["id"], hoje)
+        return _recarregar(cur, cur.fetchone()["id"], hoje, acesso.comunidade.id)
 
 
 # ---------- detalhe, observação e exclusão ----------
@@ -424,7 +437,7 @@ def detalhar(
     hoje = hoje_brasilia(agora)
     with conexao.cursor() as cur:
         linha = _buscar(cur, emprestimo_id, acesso)
-        item = _item(linha, hoje, _conf(cur, linha["conta_id"]))
+        item = _item(linha, hoje, _conf(cur, linha["conta_id"], acesso.comunidade.id))
         cur.execute(
             "SELECT data_renovacao, dias_adicionais, data_limite_anterior, data_limite_nova FROM renovacao"
             " WHERE emprestimo_id = %s ORDER BY data_renovacao, id",
@@ -449,7 +462,7 @@ def editar_observacao(
             raise ErroRegra(MSG_OBSERVACAO_ENCERRADO, status.HTTP_409_CONFLICT)
         recusar_se(validar_observacao(dados.observacao))
         cur.execute("UPDATE emprestimo SET observacao = %s WHERE id = %s", (texto(dados.observacao) or None, emprestimo_id))
-        return _recarregar(cur, emprestimo_id, hoje_brasilia(agora))
+        return _recarregar(cur, emprestimo_id, hoje_brasilia(agora), acesso.comunidade.id)
 
 
 @router.delete("/{emprestimo_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -484,7 +497,7 @@ def renovar(
     hoje = hoje_brasilia(agora)
     with conexao.cursor() as cur:
         linha = _buscar(cur, emprestimo_id, acesso, travar=True)
-        sit = situacao(datas_de(linha), hoje, _conf(cur, linha["conta_id"]))
+        sit = situacao(datas_de(linha), hoje, _conf(cur, linha["conta_id"], acesso.comunidade.id))
         recusar_se(validar_renovacao(dados.dias_adicionais, sit, linha["data_limite"]))
         n = inteiro_minimo_1(dados.dias_adicionais)
         anterior = linha["data_limite"]
@@ -495,7 +508,7 @@ def renovar(
             (emprestimo_id, hoje, n, anterior, nova),
         )
         cur.execute("UPDATE emprestimo SET data_limite = %s WHERE id = %s", (nova, emprestimo_id))
-        return _recarregar(cur, emprestimo_id, hoje)
+        return _recarregar(cur, emprestimo_id, hoje, acesso.comunidade.id)
 
 
 # ---------- HU10 — devolução ----------
@@ -538,7 +551,7 @@ def registrar_devolucao(
             cur.execute("SELECT foto FROM aviso_devolucao WHERE emprestimo_id = %s", (emprestimo_id,))
             foto = cur.fetchone()["foto"]
         d = ler_data(data_devolucao)
-        atraso = dias_atraso_devolucao(d, linha["data_limite"], _conf(cur, linha["conta_id"]))
+        atraso = dias_atraso_devolucao(d, linha["data_limite"], _conf(cur, linha["conta_id"], acesso.comunidade.id))
         cur.execute(
             "UPDATE emprestimo SET encerramento = 'Devolvido', data_devolucao = %s, estado_conservacao_retorno = %s,"
             " solicitada_pelo_dono = %s, justificativa_devolucao = %s, dias_atraso_devolucao = %s, encerrado_em = %s"
@@ -564,7 +577,7 @@ def registrar_devolucao(
                 (emprestimo_id, foto),
             )
         cur.execute("DELETE FROM aviso_devolucao WHERE emprestimo_id = %s", (emprestimo_id,))
-        return _recarregar(cur, emprestimo_id, hoje)
+        return _recarregar(cur, emprestimo_id, hoje, acesso.comunidade.id)
 
 
 # ---------- HU11 — perda ou não devolução ----------
@@ -594,7 +607,7 @@ def registrar_nao_devolucao(
             (ler_data(data_prevista), texto(dados.motivo), agora, emprestimo_id),
         )
         cur.execute("DELETE FROM aviso_devolucao WHERE emprestimo_id = %s", (emprestimo_id,))  # o aviso deixa de valer
-        return _recarregar(cur, emprestimo_id, hoje)
+        return _recarregar(cur, emprestimo_id, hoje, acesso.comunidade.id)
 
 
 # ---------- devolução informada por quem pegou emprestado ----------

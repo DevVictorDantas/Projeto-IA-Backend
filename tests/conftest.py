@@ -5,6 +5,8 @@ aplicação para ele e o apaga no fim. Se o PostgreSQL não estiver disponível,
 dependem dele são pulados.
 """
 
+from contextlib import contextmanager
+
 import psycopg2
 import pytest
 from psycopg2 import sql
@@ -56,36 +58,70 @@ def _banco_sessao():
 
 @pytest.fixture
 def banco(_banco_sessao, monkeypatch):
-    """Banco de teste limpo a cada teste (contas apagadas, permissões de volta ao padrão)."""
+    """Banco de teste limpo a cada teste: contas e comunidades apagadas (os dados, as participações
+    e as permissões de cada comunidade vão junto, em cascata)."""
     monkeypatch.setitem(db.CONFIG, "database", _banco_sessao)
     conexao = db.conectar()
     with conexao, conexao.cursor() as cur:
         cur.execute("DELETE FROM conta")
-        cur.execute(  # padrão do schema.sql (perfil Contato só com "Peguei emprestado")
-            "UPDATE permissao_perfil SET"
-            " cadastrar = (perfil <> 'Contato' OR modulo = 'peguei_emprestado'),"
-            " consultar = (perfil <> 'Contato' OR modulo = 'peguei_emprestado'),"
-            " editar = (perfil = 'Administrador' OR (perfil = 'Dono' AND modulo <> 'peguei_emprestado')),"
-            " excluir = (perfil = 'Administrador' OR (perfil = 'Dono' AND modulo <> 'peguei_emprestado')),"
-            " exclusivo_dono = (perfil = 'Administrador')"
-        )
+        cur.execute("DELETE FROM comunidade")
     yield conexao
     conexao.close()
 
 
-@pytest.fixture
-def criar_conta(banco):
-    """Cria uma conta direto no banco. Devolve a linha criada."""
+@contextmanager
+def na_comunidade(conexao, comunidade_id):
+    """Bloco numa transação com a comunidade definida para o RLS (definir_comunidade).
 
-    def _criar(email, username, senha, perfil="Dono", ativa=True):
+    Para testes que leem ou gravam direto nas tabelas de dados:
+        with na_comunidade(banco, comunidade["id"]) as cur:
+            cur.execute("INSERT INTO objeto (...) VALUES (...)")
+    Commit no fim (rollback em erro); a variável vale só nessa transação.
+    """
+    with conexao, conexao.cursor() as cur:
+        db.definir_comunidade(conexao, comunidade_id)
+        yield cur
+
+
+@pytest.fixture
+def comunidade(banco):
+    """Comunidade "Comunidade teste", ativa e com as permissões padrão. Devolve a linha."""
+    with banco, banco.cursor() as cur:
+        cur.execute("INSERT INTO comunidade (nome) VALUES ('Comunidade teste') RETURNING id, nome, ativa")
+        linha = cur.fetchone()
+        cur.execute("SELECT criar_permissoes_padrao(%s)", (linha["id"],))
+    return linha
+
+
+@pytest.fixture
+def criar_conta(banco, comunidade):
+    """Cria uma conta direto no banco, com participação. Devolve a linha criada.
+
+    perfil="Administrador" → administrador da plataforma e papel Administrador; outro valor
+    (ex.: "Dono", "Membro") → papel Membro. A participação é na `comunidade` passada (linha ou id)
+    ou, sem ela, na fixture `comunidade`; situacao=None → conta sem participação.
+    """
+
+    def _criar(email, username, senha, perfil="Dono", ativa=True, comunidade=None, situacao="Aprovada"):
+        admin = perfil == "Administrador"
+        alvo = comunidade if comunidade is not None else comunidade_padrao
+        comunidade_id = alvo["id"] if isinstance(alvo, dict) else alvo
         with banco, banco.cursor() as cur:
             cur.execute(
-                "INSERT INTO conta (email, username, senha_hash, perfil, ativa)"
-                " VALUES (%s, %s, %s, %s, %s) RETURNING id, email, username, perfil, ativa",
-                (email, username, seguranca.gerar_hash_senha(senha), perfil, ativa),
+                "INSERT INTO conta (email, username, senha_hash, perfil, ativa, administrador_plataforma)"
+                " VALUES (%s, %s, %s, %s, %s, %s)"
+                " RETURNING id, email, username, perfil, ativa, administrador_plataforma",
+                (email, username, seguranca.gerar_hash_senha(senha), "Administrador" if admin else "Dono", ativa, admin),
             )
-            return cur.fetchone()
+            conta = cur.fetchone()
+            if situacao is not None:
+                cur.execute(
+                    "INSERT INTO participacao (conta_id, comunidade_id, papel, situacao) VALUES (%s, %s, %s, %s)",
+                    (conta["id"], comunidade_id, "Administrador" if admin else "Membro", situacao),
+                )
+            return {**conta, "comunidade_id": comunidade_id if situacao is not None else None}
 
+    comunidade_padrao = comunidade
     return _criar
 
 
@@ -116,20 +152,33 @@ def hoje():
 
 
 class Api:
-    """TestClient com o token de uma conta já aplicado."""
+    """TestClient com o token de uma conta e o X-Comunidade já aplicados."""
 
-    def __init__(self, headers: dict):
+    def __init__(self, headers: dict, comunidade_id=None):
         self.cliente = TestClient(app)
         self.headers = headers
+        self.comunidade_id = comunidade_id
 
     def __getattr__(self, metodo):
         chamada = getattr(self.cliente, metodo)
         return lambda url, **kw: chamada(url, headers=self.headers, **kw)
 
 
-def entrar_api(login: str, senha: str) -> Api:
-    resposta = TestClient(app).post("/auth/entrar", json={"login": login, "senha": senha})
-    return Api({"Authorization": f"Bearer {resposta.json()['access_token']}"})
+def _primeira_comunidade(resposta: dict):
+    """Primeira comunidade da sessão (`conta.comunidades` do /auth/entrar, por nome), ou None."""
+    comunidades = resposta["conta"]["comunidades"]
+    return comunidades[0]["id"] if comunidades else None
+
+
+def entrar_api(login: str, senha: str, comunidade_id=None) -> Api:
+    """Entra e devolve o cliente com o token e o X-Comunidade (a comunidade passada ou a primeira
+    da sessão; sem nenhuma, sem o cabeçalho)."""
+    resposta = TestClient(app).post("/auth/entrar", json={"login": login, "senha": senha}).json()
+    comunidade_id = comunidade_id or _primeira_comunidade(resposta)
+    headers = {"Authorization": f"Bearer {resposta['access_token']}"}
+    if comunidade_id is not None:
+        headers[seguranca.CABECALHO_COMUNIDADE] = str(comunidade_id)
+    return Api(headers, str(comunidade_id) if comunidade_id is not None else None)
 
 
 @pytest.fixture

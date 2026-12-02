@@ -12,6 +12,7 @@ from app.seguranca import criar_token
 from db.criar_banco import criar_admin_se_faltar
 
 cliente = TestClient(app)
+MODULOS = ["objetos", "contatos", "emprestimos", "pontos_facultativos", "peguei_emprestado"]
 
 
 def entrar(login, senha):
@@ -35,8 +36,10 @@ def test_entrar_com_email(victor):
     assert resposta.status_code == 200
     corpo = resposta.json()
     assert corpo["token_type"] == "bearer"
-    assert corpo["conta"] == {"id": str(victor["id"]), "email": "victor@exemplo.com", "username": "victor", "perfil": "Dono",
-        "modulos": ["objetos", "contatos", "emprestimos", "pontos_facultativos", "peguei_emprestado"],
+    assert corpo["conta"] == {
+        "id": str(victor["id"]), "email": "victor@exemplo.com", "username": "victor", "administrador_plataforma": False,
+        "comunidades": [{"id": str(victor["comunidade_id"]), "nome": "Comunidade teste", "papel": "Membro", "modulos": MODULOS}],
+        "pendentes": [],
     }
 
 
@@ -137,7 +140,8 @@ def test_admin_inicial_criado_uma_vez(banco, monkeypatch):
     assert criar_admin_se_faltar() is True
     assert criar_admin_se_faltar() is False
     corpo = entrar("administrador@admin.com", "admin123").json()
-    assert corpo["conta"]["perfil"] == "Administrador"
+    assert corpo["conta"]["administrador_plataforma"] is True
+    assert (corpo["conta"]["comunidades"], corpo["conta"]["pendentes"]) == ([], [])  # nenhuma comunidade ainda
     assert entrar("admin", "admin123").status_code == 200
 
 
@@ -248,10 +252,16 @@ def test_senha_antiga_em_argon2_continua_entrando_e_vira_bcrypt(banco):
     assert entrar("velho", "senha-errada").status_code == 401
 
 
-def test_senha_acima_de_72_bytes(criar_conta):
+def test_senha_acima_de_72_bytes(criar_conta, comunidade):
     criar_conta("administrador@admin.com", "admin", "admin123", perfil="Administrador")
     admin = cabecalho(entrar("admin", "admin123").json()["access_token"])
-    nova = {"email": "longa@exemplo.com", "username": "longa", "senha": "a" * 73, "perfil": "Dono"}
+    nova = {
+        "email": "longa@exemplo.com",
+        "username": "longa",
+        "senha": "a" * 73,
+        "comunidade_id": str(comunidade["id"]),
+        "papel": "Membro",
+    }
     resposta = cliente.post("/contas", json=nova, headers=admin)
     assert (resposta.status_code, resposta.json()["detail"]) == (422, "A senha deve ter no máximo 72 caracteres")
     assert cliente.post("/contas", json={**nova, "senha": "a" * 72}, headers=admin).status_code == 201
@@ -263,3 +273,96 @@ def test_sistema_usa_bcrypt_custo_12():
     # _HASH_FICTICIO é gerado na carga do módulo, com o hash do sistema (antes do ajuste dos testes)
     assert seguranca.CUSTO_BCRYPT == 12
     assert seguranca._HASH_FICTICIO.startswith("$2b$12$")
+
+
+# --- Sessão com comunidades (RN77, RN97, RN102, RN103) -----------------------------------------
+
+
+def nova_comunidade(banco, nome, ativa=True):
+    with banco, banco.cursor() as cur:
+        cur.execute("INSERT INTO comunidade (nome, ativa) VALUES (%s, %s) RETURNING id, nome", (nome, ativa))
+        linha = cur.fetchone()
+        cur.execute("SELECT criar_permissoes_padrao(%s)", (linha["id"],))
+    return linha
+
+
+def participar(banco, conta, comunidade, papel="Membro", situacao="Aprovada"):
+    with banco, banco.cursor() as cur:
+        cur.execute(
+            "INSERT INTO participacao (conta_id, comunidade_id, papel, situacao) VALUES (%s, %s, %s, %s)",
+            (conta["id"], comunidade["id"], papel, situacao),
+        )
+
+
+def test_entrar_devolve_comunidades(criar_conta, banco):
+    from conftest import na_comunidade
+
+    beta, alfa = nova_comunidade(banco, "Beta"), nova_comunidade(banco, "alfa")
+    gama, delta = nova_comunidade(banco, "Gama"), nova_comunidade(banco, "Delta")
+    fechada = nova_comunidade(banco, "Fechada", ativa=False)
+    ana = criar_conta("ana@exemplo.com", "ana", "senha-forte-10", situacao=None)
+    participar(banco, ana, beta, papel="Administrador")
+    participar(banco, ana, alfa)
+    participar(banco, ana, gama, situacao="Pendente")
+    participar(banco, ana, delta, situacao="Suspensa")
+    participar(banco, ana, fechada)
+    with na_comunidade(banco, alfa["id"]) as cur:  # módulos são por comunidade e papel
+        cur.execute(
+            "UPDATE permissao_papel SET consultar = false WHERE comunidade_id = %s AND papel = 'Membro' AND modulo = 'objetos'",
+            (alfa["id"],),
+        )
+    resposta = entrar("ana", "senha-forte-10")
+    assert resposta.status_code == 200
+    conta = resposta.json()["conta"]
+    assert "perfil" not in conta and "modulos" not in conta
+    assert conta["administrador_plataforma"] is False
+    assert conta["comunidades"] == [
+        {"id": str(alfa["id"]), "nome": "alfa", "papel": "Membro", "modulos": MODULOS[1:]},
+        {"id": str(beta["id"]), "nome": "Beta", "papel": "Administrador", "modulos": MODULOS},
+    ]
+    assert conta["pendentes"] == [{"id": str(gama["id"]), "nome": "Gama"}]
+    eu = cliente.get("/auth/eu", headers=cabecalho(resposta.json()["access_token"]))
+    assert eu.json() == conta
+
+
+@pytest.mark.parametrize("situacao", [None, "Suspensa"])
+def test_entrar_sem_participacao(criar_conta, situacao):
+    criar_conta("ana@exemplo.com", "ana", "senha-forte-10", situacao=situacao)
+    resposta = entrar("ana", "senha-forte-10")
+    assert resposta.status_code == 200
+    conta = resposta.json()["conta"]
+    assert (conta["comunidades"], conta["pendentes"]) == ([], [])
+
+
+def test_entrar_so_com_pendentes(criar_conta):
+    criar_conta("ana@exemplo.com", "ana", "senha-forte-10", situacao="Pendente")
+    resposta = entrar("ana", "senha-forte-10")
+    assert (resposta.status_code, resposta.json()) == (401, {"detail": "Seu cadastro ainda está aguardando aprovação"})
+
+
+def test_plataforma_ve_todas_as_comunidades(criar_conta, banco, comunidade):
+    beta, alfa = nova_comunidade(banco, "Beta"), nova_comunidade(banco, "Alfa")
+    nova_comunidade(banco, "Fechada", ativa=False)
+    ti = criar_conta("ti@exemplo.com", "equipe_ti", "senha-forte-10", perfil="Administrador", situacao=None)
+    participar(banco, ti, beta)  # participa como Membro, mas é Administrador para a plataforma
+    resposta = entrar("equipe_ti", "senha-forte-10")
+    assert resposta.status_code == 200
+    conta = resposta.json()["conta"]
+    assert conta["administrador_plataforma"] is True
+    assert conta["comunidades"] == [
+        {"id": str(alfa["id"]), "nome": "Alfa", "papel": "Administrador", "modulos": MODULOS},
+        {"id": str(beta["id"]), "nome": "Beta", "papel": "Administrador", "modulos": MODULOS},
+        {"id": str(comunidade["id"]), "nome": "Comunidade teste", "papel": "Administrador", "modulos": MODULOS},
+    ]
+
+
+def test_plataforma_com_pendente_entra(criar_conta):
+    criar_conta("ti@exemplo.com", "equipe_ti", "senha-forte-10", perfil="Administrador", situacao="Pendente")
+    resposta = entrar("equipe_ti", "senha-forte-10")
+    assert resposta.status_code == 200
+    assert [c["nome"] for c in resposta.json()["conta"]["comunidades"]] == ["Comunidade teste"]
+
+
+def test_quero_emprestar_removida(victor):
+    token = entrar("victor", "senha-forte-10").json()["access_token"]
+    assert cliente.post("/auth/quero-emprestar", headers=cabecalho(token)).status_code in (404, 405)

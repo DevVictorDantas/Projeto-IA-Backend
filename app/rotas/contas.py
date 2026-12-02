@@ -1,51 +1,55 @@
-"""HU18 — Gerenciar contas (só o perfil Administrador): RN02, RN63, RN64, RN66, RN67, RN74.
+"""HU18 — Gerenciar contas (só o administrador da plataforma): RN02, RN63, RN64, RN66, RN67, RN74.
 
-As validações e a gravação também servem ao "Criar conta" do visitante (RN77, em auth.py)."""
+A conta nasce com uma comunidade e um papel iniciais (participação já Aprovada), no lugar do
+antigo perfil. O PATCH ativa/desativa a conta, redefine a senha e dá ou tira
+administrador_plataforma, sem deixar a plataforma sem nenhum administrador ativo (RN67, no nível
+da plataforma). O administrador da comunidade nunca mexe na conta (só na participação).
+
+As validações de e-mail, nome de usuário e senha também servem ao "Criar conta" do visitante
+(RN77, em auth.py); a gravação fica em servicos.gravar_conta / gravar_participacao.
+"""
 
 import re
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-import psycopg2
 from fastapi import APIRouter, Depends, HTTPException, status
 from psycopg2.extensions import connection as Conexao
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.db import get_conexao
 from app.seguranca import (
     MSG_CONTA_NAO_ENCONTRADA,
-    PERFIL_ADMIN,
-    PERFIL_CONTATO,
-    PERFIL_DONO,
     MSG_SENHA_LONGA,
+    PAPEL_ADMIN,
+    PAPEL_MEMBRO,
     encerrar_sessoes,
-    exigir_admin,
+    exigir_plataforma,
     gerar_hash_senha,
     senha_cabe_no_bcrypt,
 )
+from app.servicos import gravar_conta, gravar_participacao
 
-router = APIRouter(prefix="/contas", tags=["contas"], dependencies=[Depends(exigir_admin)])
+router = APIRouter(prefix="/contas", tags=["contas"], dependencies=[Depends(exigir_plataforma)])
 
 # Mensagens da espec
-MSG_EMAIL_USADO = "Já existe uma conta com este e-mail"  # RN02
-MSG_USERNAME_USADO = "Já existe uma conta com este nome de usuário"  # RN74
 MSG_USERNAME_INVALIDO = (  # RN74
     "O nome de usuário deve ter de 3 a 30 caracteres: letras sem acento, números, ponto, hífen ou sublinhado"
 )
 MSG_SENHA_CURTA = "A senha deve ter pelo menos 8 caracteres"  # RN02
-MSG_ULTIMO_ADMIN = "É preciso manter pelo menos um administrador ativo"  # RN67
+MSG_ULTIMO_ADMIN_PLATAFORMA = "É preciso manter pelo menos um administrador da plataforma ativo"  # RN67
 MSG_SENHAS_DIFERENTES = "As senhas não conferem"  # RN77 (criar conta)
 # LACUNA (RN02): a espec exige "e-mail válido" para a conta, mas só define o texto do erro para
 # o e-mail do contato (RN12, HU06). Usa-se o mesmo texto.
 MSG_EMAIL_INVALIDO = "E-mail inválido"
-# LACUNA (RN63): a espec não define mensagem para perfil fora da lista; a tela só oferece os dois.
-MSG_PERFIL_INVALIDO = "Escolha o perfil: Administrador ou Dono"
+# LACUNA (RN63): a espec não define mensagem para papel fora da lista; a tela só oferece os dois.
+MSG_PAPEL_INVALIDO = "Escolha o papel: Administrador ou Membro"
 
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")  # mesmo formato do CHECK em schema.sql
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,30}$")  # RN74 (mesmo CHECK do schema.sql)
 SENHA_MINIMA = 8  # RN02
-PERFIS = (PERFIL_ADMIN, PERFIL_DONO, PERFIL_CONTATO)  # RN63 + Contato (quem pegou emprestado)
+PAPEIS = (PAPEL_ADMIN, PAPEL_MEMBRO)
 
 # Os limites de tamanho abaixo só barram abuso; as regras da espec são conferidas no código,
 # para devolver as mensagens exatas.
@@ -54,27 +58,34 @@ Senha = Annotated[str, Field(max_length=128)]
 
 
 class NovaConta(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # o antigo `perfil` vira 422 "Dados inválidos"
+
     email: Texto
     username: Texto
     senha: Senha
-    perfil: Texto
+    # Texto (não UUID) para que vazio ou inválido vire "Escolha a comunidade".
+    comunidade_id: Annotated[str, Field(max_length=64)]
+    papel: Texto
 
 
 class AlteracaoConta(BaseModel):
     """Campos opcionais: só o que vier é alterado."""
 
-    perfil: Texto | None = None
+    model_config = ConfigDict(extra="forbid")
+
     ativa: bool | None = None
     senha: Senha | None = None  # redefinir a senha (RN64)
+    administrador_plataforma: bool | None = None
 
 
 class Conta(BaseModel):
     id: UUID
     email: str
     username: str
-    perfil: str
     ativa: bool
+    administrador_plataforma: bool
     criado_em: datetime
+
 
 
 def _erro(codigo: int, mensagem: str) -> HTTPException:
@@ -86,11 +97,6 @@ def _validar_senha(senha: str) -> None:
         raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_SENHA_CURTA)
     if not senha_cabe_no_bcrypt(senha):
         raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_SENHA_LONGA)
-
-
-def _validar_perfil(perfil: str) -> None:
-    if perfil not in PERFIS:
-        raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_PERFIL_INVALIDO)
 
 
 def erros_dos_dados_da_conta(email: str, username: str, senha: str) -> list[str]:
@@ -107,34 +113,19 @@ def erros_dos_dados_da_conta(email: str, username: str, senha: str) -> list[str]
     return erros
 
 
-def gravar_conta(conexao: Conexao, email: str, username: str, senha: str, perfil: str) -> dict:
-    """Grava a conta já validada (ativa, RN66). E-mail ou usuário repetido vira 409 com a mensagem da espec."""
-    try:
-        with conexao.cursor() as cur:
-            cur.execute(
-                "INSERT INTO conta (email, username, senha_hash, perfil) VALUES (%s, %s, %s, %s)"
-                " RETURNING id, email, username, perfil, ativa, criado_em",
-                (email, username, gerar_hash_senha(senha), perfil),
-            )
-            return cur.fetchone()
-    except psycopg2.errors.UniqueViolation as erro:
-        # O índice único do banco é a garantia final, inclusive com dois cadastros ao mesmo tempo.
-        if erro.diag.constraint_name == "conta_username_unico":
-            raise _erro(status.HTTP_409_CONFLICT, MSG_USERNAME_USADO) from None
-        raise _erro(status.HTTP_409_CONFLICT, MSG_EMAIL_USADO) from None
-
-
 @router.get("", response_model=list[Conta])
 def listar(conexao: Annotated[Conexao, Depends(get_conexao)]) -> list[dict]:
     with conexao.cursor() as cur:
-        cur.execute("SELECT id, email, username, perfil, ativa, criado_em FROM conta ORDER BY lower(username)")
+        cur.execute("SELECT id, email, username, ativa, administrador_plataforma, criado_em FROM conta ORDER BY lower(username)")
         return cur.fetchall()
 
 
 @router.get("/{conta_id}", response_model=Conta)
 def detalhar(conta_id: UUID, conexao: Annotated[Conexao, Depends(get_conexao)]) -> dict:
     with conexao.cursor() as cur:
-        cur.execute("SELECT id, email, username, perfil, ativa, criado_em FROM conta WHERE id = %s", (conta_id,))
+        cur.execute(
+            "SELECT id, email, username, ativa, administrador_plataforma, criado_em FROM conta WHERE id = %s", (conta_id,)
+        )
         conta = cur.fetchone()
     if conta is None:
         raise _erro(status.HTTP_404_NOT_FOUND, MSG_CONTA_NAO_ENCONTRADA)
@@ -143,47 +134,58 @@ def detalhar(conta_id: UUID, conexao: Annotated[Conexao, Depends(get_conexao)]) 
 
 @router.post("", response_model=Conta, status_code=status.HTTP_201_CREATED)
 def cadastrar(dados: NovaConta, conexao: Annotated[Conexao, Depends(get_conexao)]) -> dict:
-    """RN02, RN63, RN64, RN74. A conta começa ativa (RN66)."""
+    """RN02, RN63, RN64, RN74. A conta começa ativa (RN66), com participação Aprovada na comunidade
+    escolhida (ativa), no papel escolhido."""
+    # auth.py importa este módulo: a importação de lá fica aqui, na hora do uso.
+    from app.rotas.auth import MSG_ESCOLHA_COMUNIDADE, comunidade_escolhida
+
     email = dados.email.strip()
     username = dados.username.strip()
-    if not EMAIL_RE.match(email):
-        raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_EMAIL_INVALIDO)
-    if not USERNAME_RE.match(username):
-        raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_USERNAME_INVALIDO)
-    _validar_senha(dados.senha)
-    _validar_perfil(dados.perfil)
-    return gravar_conta(conexao, email, username, dados.senha, dados.perfil)
+    erros = erros_dos_dados_da_conta(email, username, dados.senha)
+    if erros:
+        raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, erros[0])
+    comunidade = comunidade_escolhida(conexao, dados.comunidade_id)
+    if comunidade is None:
+        raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_ESCOLHA_COMUNIDADE)
+    if dados.papel not in PAPEIS:
+        raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_PAPEL_INVALIDO)
+    conta = gravar_conta(conexao, email, username, dados.senha)
+    gravar_participacao(conexao, conta["id"], comunidade["id"], dados.papel, "Aprovada")
+    return conta
 
 
 @router.patch("/{conta_id}", response_model=Conta)
 def alterar(conta_id: UUID, dados: AlteracaoConta, conexao: Annotated[Conexao, Depends(get_conexao)]) -> dict:
-    """Altera perfil (RN63), ativa/desativa (RN66) ou redefine a senha (RN64), respeitando a RN67."""
-    if dados.perfil is not None:
-        _validar_perfil(dados.perfil)
+    """Ativa/desativa (RN66), redefine a senha (RN64) e dá ou tira administrador_plataforma, sem
+    desativar nem rebaixar o último administrador da plataforma ativo (RN67)."""
     if dados.senha is not None:
         _validar_senha(dados.senha)
 
     with conexao.cursor() as cur:
-        # RN67: trava as contas de administrador ativas para que duas alterações simultâneas
-        # não deixem o sistema sem nenhum administrador.
-        cur.execute("SELECT id FROM conta WHERE perfil = %s AND ativa ORDER BY id FOR UPDATE", (PERFIL_ADMIN,))
+        # RN67: trava as contas de administrador da plataforma ativas para que duas alterações
+        # simultâneas não deixem a plataforma sem nenhum administrador.
+        cur.execute("SELECT id FROM conta WHERE administrador_plataforma AND ativa ORDER BY id FOR UPDATE")
         admins_ativos = {linha["id"] for linha in cur.fetchall()}
-        cur.execute("SELECT perfil, ativa FROM conta WHERE id = %s FOR UPDATE", (conta_id,))
+        cur.execute("SELECT administrador_plataforma, ativa FROM conta WHERE id = %s FOR UPDATE", (conta_id,))
         atual = cur.fetchone()
         if atual is None:
             raise _erro(status.HTTP_404_NOT_FOUND, MSG_CONTA_NAO_ENCONTRADA)
 
-        perfil = dados.perfil if dados.perfil is not None else atual["perfil"]
+        plataforma = (
+            dados.administrador_plataforma
+            if dados.administrador_plataforma is not None
+            else atual["administrador_plataforma"]
+        )
         ativa = dados.ativa if dados.ativa is not None else atual["ativa"]
-        deixa_de_ser_admin_ativo = conta_id in admins_ativos and not (perfil == PERFIL_ADMIN and ativa)
+        deixa_de_ser_admin_ativo = conta_id in admins_ativos and not (plataforma and ativa)
         if deixa_de_ser_admin_ativo and len(admins_ativos) == 1:
-            raise _erro(status.HTTP_409_CONFLICT, MSG_ULTIMO_ADMIN)
+            raise _erro(status.HTTP_409_CONFLICT, MSG_ULTIMO_ADMIN_PLATAFORMA)
 
         senha_hash = gerar_hash_senha(dados.senha) if dados.senha is not None else None
         cur.execute(
-            "UPDATE conta SET perfil = %s, ativa = %s, senha_hash = COALESCE(%s, senha_hash) WHERE id = %s"
-            " RETURNING id, email, username, perfil, ativa, criado_em",
-            (perfil, ativa, senha_hash, conta_id),
+            "UPDATE conta SET administrador_plataforma = %s, ativa = %s, senha_hash = COALESCE(%s, senha_hash)"
+            " WHERE id = %s RETURNING id, email, username, ativa, administrador_plataforma, criado_em",
+            (plataforma, ativa, senha_hash, conta_id),
         )
         alterada = cur.fetchone()
         if senha_hash is not None:

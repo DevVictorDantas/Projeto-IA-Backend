@@ -6,8 +6,8 @@ import io
 import pytest
 from PIL import Image
 
-from conftest import entrar_api
-from test_acervo import emprestar, erro, novo_contato, novo_objeto
+from conftest import entrar_api, na_comunidade
+from test_acervo import emprestar, erro, mudar_permissao, novo_contato, novo_objeto
 
 URL = "/peguei-emprestado"
 
@@ -25,8 +25,8 @@ def informar(api, emp, foto=True, **campos):
 
 @pytest.fixture
 def cena(dono, criar_conta, hoje):
-    """Ana (perfil Contato, ligada) pegou o livro do victor em 02/11 por 10 dias (limite 12/11)."""
-    criar_conta("ana@exemplo.com", "ana", "senha-forte-10", perfil="Contato")
+    """Ana (Membro, ligada) pegou o livro do victor em 02/11 por 10 dias (limite 12/11)."""
+    criar_conta("ana@exemplo.com", "ana", "senha-forte-10")
     ana = entrar_api("ana", "senha-forte-10")
     contato = novo_contato(dono, "Ana Souza")
     codigo = dono.post(f"/contatos/{contato}/convite").json()["codigo"]
@@ -103,7 +103,7 @@ def test_dono_recusa_o_aviso(cena, dono, hoje):
 def test_nao_devolucao_descarta_o_aviso(cena, dono, banco):
     informar(cena["ana"], cena["emp"])
     dono.post(f"/emprestimos/{cena['emp']}/nao-devolucao", json={"motivo": "Não voltou de verdade"})
-    with banco.cursor() as cur:
+    with na_comunidade(banco, dono.comunidade_id) as cur:
         cur.execute("SELECT count(*) AS n FROM aviso_devolucao")
         assert cur.fetchone()["n"] == 0
     assert cena["ana"].get(f"{URL}/{cena['emp']}").json()["situacao"] == "Não devolvido"
@@ -131,7 +131,7 @@ def test_multipart_do_dono_com_erros_de_regra(dono):
 
 def test_isolamento_das_fotos_e_do_aviso(cena, criar_conta):
     informar(cena["ana"], cena["emp"])
-    criar_conta("bia@exemplo.com", "bia", "senha-forte-10", perfil="Contato")
+    criar_conta("bia@exemplo.com", "bia", "senha-forte-10")
     bia = entrar_api("bia", "senha-forte-10")
     for caminho in ("foto-aviso", "foto-devolucao"):
         assert bia.get(f"{URL}/{cena['emp']}/{caminho}").status_code == 404
@@ -141,12 +141,8 @@ def test_isolamento_das_fotos_e_do_aviso(cena, criar_conta):
     assert carla.get(f"/emprestimos/{cena['emp']}/foto-aviso").status_code == 404
 
 
-def test_sem_permissao_de_informar(cena, criar_conta):
-    criar_conta("administrador@admin.com", "admin", "admin123", perfil="Administrador")
-    admin = entrar_api("admin", "admin123")
-    marcas = admin.get("/permissoes/Contato").json()
-    marcas["peguei_emprestado"]["cadastrar"] = False
-    admin.put("/permissoes/Contato", json=marcas)
+def test_sem_permissao_de_informar(cena, banco):
+    mudar_permissao(banco, cena["ana"].comunidade_id, "peguei_emprestado", cadastrar=False)  # papel Membro
     assert informar(cena["ana"], cena["emp"]).status_code == 403
 
 

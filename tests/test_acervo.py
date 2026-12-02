@@ -1,8 +1,9 @@
 """Aceite: HU02–HU07 (objetos e contatos), HU14 (histórico) e HU16 (pontos facultativos)."""
 
 import pytest
+from psycopg2 import sql
 
-from conftest import entrar_api
+from conftest import entrar_api, na_comunidade
 
 
 def novo_objeto(api, nome, categoria="Livro", estado="Ótimo"):
@@ -23,6 +24,18 @@ def emprestar(api, objeto, contato, data, prazo):
     )
     assert resposta.status_code == 201, resposta.json()
     return resposta.json()["id"]
+
+
+def mudar_permissao(banco, comunidade_id, modulo, papel="Membro", **marcas):
+    """Muda marcas de um papel num módulo da comunidade, direto no banco (permissao_papel)."""
+    with na_comunidade(banco, comunidade_id) as cur:
+        for operacao, valor in marcas.items():
+            cur.execute(
+                sql.SQL("UPDATE permissao_papel SET {} = %s WHERE comunidade_id = %s AND papel = %s AND modulo = %s").format(
+                    sql.Identifier(operacao)
+                ),
+                (valor, comunidade_id, papel, modulo),
+            )
 
 
 def erro(resposta, codigo=422):
@@ -126,7 +139,7 @@ def test_excluir_objeto_extraviado_leva_o_historico(dono, banco):
     emp = emprestar(dono, fifa, novo_contato(dono, "Bruno Lima"), "2026-11-02", 5)
     dono.post(f"/emprestimos/{emp}/nao-devolucao", json={"motivo": "Bruno perdeu o jogo na mudança"})
     assert dono.delete(f"/objetos/{fifa}").status_code == 204
-    with banco.cursor() as cur:
+    with na_comunidade(banco, dono.comunidade_id) as cur:
         cur.execute("SELECT count(*) AS n FROM emprestimo")
         assert cur.fetchone()["n"] == 0  # RN56
 
@@ -327,12 +340,10 @@ def test_admin_respeita_rn20_na_conta_do_dono(dono, criar_conta, hoje):
     assert erro(resposta) == "Bruno Lima tem empréstimo atrasado e não pode receber novos empréstimos"  # HU20
 
 
-def test_excluir_desmarcado_para_o_dono_mas_nao_para_o_admin(dono, criar_conta):
+def test_excluir_desmarcado_para_o_dono_mas_nao_para_o_admin(dono, criar_conta, banco):
     criar_conta("administrador@admin.com", "admin", "admin123", perfil="Administrador")
     admin = entrar_api("admin", "admin123")
-    marcas = admin.get("/permissoes/Dono").json()
-    marcas["objetos"]["excluir"] = False
-    admin.put("/permissoes/Dono", json=marcas)
+    mudar_permissao(banco, dono.comunidade_id, "objetos", excluir=False)  # papel Membro
     abbey = novo_objeto(dono, "Abbey Road", categoria="CD")
     assert erro(dono.delete(f"/objetos/{abbey}"), 403) == "Você não tem permissão para esta ação"
     assert len(dono.get("/objetos").json()["itens"]) == 1  # continua cadastrado

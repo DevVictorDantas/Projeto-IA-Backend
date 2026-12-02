@@ -2,6 +2,7 @@
 
 import pytest
 
+from conftest import na_comunidade
 from test_acervo import emprestar, erro, novo_contato, novo_objeto
 
 
@@ -341,7 +342,7 @@ def test_excluir_remove_renovacoes(dono, base, banco):
     e = novo(dono, base["dom"], base["ana"]).json()["id"]
     dono.post(f"/emprestimos/{e}/renovacoes", json={"dias_adicionais": 5})
     dono.delete(f"/emprestimos/{e}")
-    with banco.cursor() as cur:
+    with na_comunidade(banco, dono.comunidade_id) as cur:
         cur.execute("SELECT count(*) AS n FROM renovacao")
         assert cur.fetchone()["n"] == 0  # RN60
 

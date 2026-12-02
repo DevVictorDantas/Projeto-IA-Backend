@@ -57,17 +57,21 @@ def _normalizar(t: str) -> str:
 
 
 def _buscar(cur, objeto_id: UUID, acesso: Acesso) -> dict:
-    cur.execute("SELECT id, conta_id, nome, categoria, estado_conservacao FROM objeto WHERE id = %s", (objeto_id,))
+    """Objeto ao alcance de quem pede; de outra conta ou de outra comunidade = inexistente (RN03, RN99)."""
+    cur.execute(
+        "SELECT id, conta_id, nome, categoria, estado_conservacao FROM objeto WHERE id = %s AND comunidade_id = %s",
+        (objeto_id, acesso.comunidade.id),
+    )
     linha = cur.fetchone()
     if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
         raise ErroRegra(MSG_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
     return linha
 
 
-def _com_status(cur, objeto_id: UUID, hoje: date) -> dict:
-    cur.execute(consulta(SQL_OBJETOS_COM_STATUS, "o.id = %s"), (objeto_id,))
+def _com_status(cur, objeto_id: UUID, hoje: date, acesso: Acesso) -> dict:
+    cur.execute(consulta(SQL_OBJETOS_COM_STATUS, "o.id = %s AND o.comunidade_id = %s"), (objeto_id, acesso.comunidade.id))
     linha = cur.fetchone()
-    conf = confs_das_contas(cur, [linha["conta_id"]])[linha["conta_id"]]
+    conf = confs_das_contas(cur, [linha["conta_id"]], acesso.comunidade.id)[linha["conta_id"]]
     return objeto_com_status(linha, hoje, conf)
 
 
@@ -94,7 +98,7 @@ def listar(
     with conexao.cursor() as cur:
         cur.execute(pedido, params)
         linhas = cur.fetchall()
-        confs = confs_das_contas(cur, (linha["conta_id"] for linha in linhas))
+        confs = confs_das_contas(cur, (linha["conta_id"] for linha in linhas), acesso.comunidade.id)
     itens = [objeto_com_status(linha, hoje, confs[linha["conta_id"]]) for linha in linhas]
     termo = _normalizar(texto(busca))
     if termo:
@@ -120,7 +124,7 @@ def cadastrar(
             " VALUES (%s, %s, %s, %s, %s) RETURNING id",
             (acesso.conta_alvo, texto(dados.nome), dados.categoria, dados.estado_conservacao, texto(dados.observacao) or None),
         )
-        return _com_status(cur, cur.fetchone()["id"], hoje_brasilia(agora))
+        return _com_status(cur, cur.fetchone()["id"], hoje_brasilia(agora), acesso)
 
 
 @router.get("/{objeto_id}")
@@ -132,7 +136,7 @@ def detalhar(
 ) -> dict:
     with conexao.cursor() as cur:
         _buscar(cur, objeto_id, acesso)
-        return _com_status(cur, objeto_id, hoje_brasilia(agora))
+        return _com_status(cur, objeto_id, hoje_brasilia(agora), acesso)
 
 
 @router.put("/{objeto_id}")
@@ -152,7 +156,7 @@ def editar(
             " WHERE id = %s",
             (texto(dados.nome), dados.categoria, dados.estado_conservacao, texto(dados.observacao) or None, objeto_id),
         )
-        return _com_status(cur, objeto_id, hoje_brasilia(agora))
+        return _com_status(cur, objeto_id, hoje_brasilia(agora), acesso)
 
 
 @router.delete("/{objeto_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -196,7 +200,7 @@ def enviar_foto(
             " altura = EXCLUDED.altura, atualizada_em = clock_timestamp()",
             (objeto_id, tratada.conteudo, tratada.largura, tratada.altura),
         )
-        return _com_status(cur, objeto_id, hoje_brasilia(agora))
+        return _com_status(cur, objeto_id, hoje_brasilia(agora), acesso)
 
 
 @router.delete("/{objeto_id}/foto", status_code=status.HTTP_204_NO_CONTENT)
@@ -240,7 +244,7 @@ def historico(
     hoje = hoje_brasilia(agora)
     with conexao.cursor() as cur:
         objeto = _buscar(cur, objeto_id, acesso)
-        conf = confs_das_contas(cur, [objeto["conta_id"]])[objeto["conta_id"]]
+        conf = confs_das_contas(cur, [objeto["conta_id"]], acesso.comunidade.id)[objeto["conta_id"]]
         cur.execute(
             "SELECT e.*, c.nome AS contato_nome,"
             " EXISTS (SELECT 1 FROM emprestimo_foto_devolucao fd WHERE fd.emprestimo_id = e.id) AS tem_foto_devolucao"

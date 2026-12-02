@@ -63,20 +63,35 @@ def _tentativas_recentes(cur, conta_id: UUID | None, ip: str | None, agora: date
     return cur.fetchone()["n"]
 
 
-def _registrar_tentativa(conta_id: UUID | None, ip: str | None, agora: datetime) -> None:
-    """Grava numa conexão à parte: o pedido com código errado é desfeito, a tentativa não."""
+def _registrar_tentativa(conta_id: UUID | None, ip: str | None, agora: datetime, comunidade_id: UUID) -> None:
+    """Grava numa conexão à parte: o pedido com código errado é desfeito, a tentativa não.
+
+    A conexão à parte também define a comunidade do pedido (RLS): a tentativa fica nela
+    (comunidade_id vem do DEFAULT da variável)."""
     conexao = db.conectar()
     try:
         with conexao, conexao.cursor() as cur:
+            db.definir_comunidade(conexao, comunidade_id)
             cur.execute("INSERT INTO tentativa_convite (conta_id, ip, em) VALUES (%s, %s, %s)", (conta_id, ip, agora))
     finally:
         conexao.close()
 
 
-def conferir_codigo(cur, codigo: Any, agora: datetime, conta_id: UUID | None = None, ip: str | None = None) -> dict:
+def conferir_codigo(
+    cur,
+    codigo: Any,
+    agora: datetime,
+    conta_id: UUID | None = None,
+    ip: str | None = None,
+    comunidade_id: UUID | None = None,
+) -> dict:
     """Confere o código (sem usá-lo). Devolve {contato_id, dono_id, dono_username} ou lança ErroRegra.
 
+    Só vale o código de um contato da comunidade do pedido (RN107): o de outra comunidade é
+    "inválido ou expirado" (o RLS já o esconde; o filtro por comunidade_id fica também aqui).
     Código errado conta tentativa; com 10 erros na última hora, recusa com 429 até a hora passar.
+    Sem comunidade_id (chamada antiga do criar conta, que deixa de pedir código), a tentativa não
+    é gravada: tentativa_convite é uma tabela da comunidade.
     """
     normal = normalizar_codigo(codigo)
     if not normal:
@@ -86,12 +101,14 @@ def conferir_codigo(cur, codigo: Any, agora: datetime, conta_id: UUID | None = N
     cur.execute(
         "SELECT cv.contato_id, c.conta_id AS dono_id, d.username AS dono_username"
         " FROM convite_contato cv JOIN contato c ON c.id = cv.contato_id JOIN conta d ON d.id = c.conta_id"
-        " WHERE cv.codigo = %s AND cv.expira_em > %s AND c.conta_ligada_id IS NULL",
-        (normal, agora),
+        " WHERE cv.codigo = %s AND cv.expira_em > %s AND c.conta_ligada_id IS NULL"
+        " AND c.comunidade_id = coalesce(%s, c.comunidade_id)",
+        (normal, agora, comunidade_id),
     )
     achado = cur.fetchone()
     if achado is None:
-        _registrar_tentativa(conta_id, ip, agora)
+        if comunidade_id is not None:
+            _registrar_tentativa(conta_id, ip, agora, comunidade_id)
         raise ErroRegra(MSG_CODIGO_INVALIDO)
     return achado
 
@@ -126,10 +143,11 @@ def usar_codigo(
     conexao: Banco,
     agora: Agora,
 ) -> dict:
-    """Liga a conta (a própria; o administrador pode usar ?conta=) ao contato do convite."""
+    """Liga a conta (a própria; o administrador pode usar ?conta=) ao contato do convite, só com
+    código da comunidade do pedido (RN107)."""
     conta_id = acesso.conta_alvo
     with conexao.cursor() as cur:
-        convite = conferir_codigo(cur, pedido.codigo, agora, conta_id=conta_id)
+        convite = conferir_codigo(cur, pedido.codigo, agora, conta_id=conta_id, comunidade_id=acesso.comunidade.id)
         return ligar(cur, convite, conta_id)
 
 
@@ -158,11 +176,13 @@ CAMPOS = (
 )
 
 
-def _linhas(cur, conta_id: UUID, emprestimo_id: UUID | None = None) -> list[dict]:
-    """Empréstimos dos contatos ligados à conta (todos os donos), com o dono de cada um."""
-    filtro, params = "c.conta_ligada_id = %s", (conta_id,)
+def _linhas(cur, conta_id: UUID, comunidade_id: UUID, emprestimo_id: UUID | None = None) -> list[dict]:
+    """Empréstimos dos contatos ligados à conta (todos os donos) na comunidade do pedido, com o dono
+    de cada um."""
+    filtro, params = "c.conta_ligada_id = %s AND e.comunidade_id = %s", (conta_id, comunidade_id)
     if emprestimo_id is not None:
-        filtro, params = "c.conta_ligada_id = %s AND e.id = %s", (conta_id, emprestimo_id)
+        filtro = "c.conta_ligada_id = %s AND e.comunidade_id = %s AND e.id = %s"
+        params = (conta_id, comunidade_id, emprestimo_id)
     cur.execute(consulta(SQL_EMPRESTIMOS, filtro, " ORDER BY e.data_limite, e.criado_em"), params)
     linhas = cur.fetchall()
     if linhas:
@@ -217,14 +237,16 @@ def _item_de_quem_pegou(linha: dict, hoje, conf) -> dict:
     }
 
 
-def _itens(cur, linhas: list[dict], agora: datetime) -> list[dict]:
+def _itens(cur, linhas: list[dict], agora: datetime, comunidade_id: UUID) -> list[dict]:
     hoje = hoje_brasilia(agora)
-    confs = confs_das_contas(cur, (l["conta_id"] for l in linhas))  # calendário de cada dono (RN57, RN78)
+    # calendário de cada dono nesta comunidade (RN57, RN78, RN97)
+    confs = confs_das_contas(cur, (l["conta_id"] for l in linhas), comunidade_id)
     return [_item_de_quem_pegou(l, hoje, confs[l["conta_id"]]) for l in linhas]
 
 
-def _um(cur, conta_id: UUID, emprestimo_id: UUID) -> dict:
-    linhas = _linhas(cur, conta_id, emprestimo_id)
+def _um(cur, acesso: Acesso, emprestimo_id: UUID) -> dict:
+    """Empréstimo ligado à conta da área, na comunidade do pedido; senão 404."""
+    linhas = _linhas(cur, acesso.conta_alvo, acesso.comunidade.id, emprestimo_id)
     if not linhas:
         raise ErroRegra(MSG_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
     return linhas[0]
@@ -238,8 +260,11 @@ def listar(acesso: Consultar, conexao: Banco, agora: Agora) -> dict:
     """Em aberto (por data limite) e histórico (do encerramento mais recente para o mais antigo).
     Sempre de uma conta só: a própria ou, para o administrador, a escolhida em ?conta= (nunca todas)."""
     with conexao.cursor() as cur:
-        itens = _itens(cur, _linhas(cur, acesso.conta_alvo), agora)
-        cur.execute("SELECT count(*) AS n FROM contato WHERE conta_ligada_id = %s", (acesso.conta_alvo,))
+        itens = _itens(cur, _linhas(cur, acesso.conta_alvo, acesso.comunidade.id), agora, acesso.comunidade.id)
+        cur.execute(
+            "SELECT count(*) AS n FROM contato WHERE conta_ligada_id = %s AND comunidade_id = %s",
+            (acesso.conta_alvo, acesso.comunidade.id),
+        )
         ligacoes = cur.fetchone()["n"]
     abertos = [i for i in itens if i["situacao"] in (Situacao.ATIVO.value, Situacao.ATRASADO.value)]
     historico = sorted(
@@ -258,14 +283,14 @@ def listar(acesso: Consultar, conexao: Banco, agora: Agora) -> dict:
 @router.get("/{emprestimo_id}")
 def detalhar(emprestimo_id: UUID, acesso: Consultar, conexao: Banco, agora: Agora) -> dict:
     with conexao.cursor() as cur:
-        return _itens(cur, [_um(cur, acesso.conta_alvo, emprestimo_id)], agora)[0]
+        return _itens(cur, [_um(cur, acesso, emprestimo_id)], agora, acesso.comunidade.id)[0]
 
 
 @router.get("/{emprestimo_id}/foto", response_class=Response)
 def foto_do_objeto(emprestimo_id: UUID, acesso: Consultar, conexao: Banco) -> Response:
     """Foto atual do objeto do empréstimo (RN79), só para quem está ligado a ele."""
     with conexao.cursor() as cur:
-        linha = _um(cur, acesso.conta_alvo, emprestimo_id)
+        linha = _um(cur, acesso, emprestimo_id)
         cur.execute("SELECT conteudo FROM objeto_foto WHERE objeto_id = %s", (linha["objeto_id"],))
         foto = cur.fetchone()
     if foto is None:
@@ -276,14 +301,14 @@ def foto_do_objeto(emprestimo_id: UUID, acesso: Consultar, conexao: Banco) -> Re
 @router.get("/{emprestimo_id}/foto-devolucao", response_class=Response)
 def foto_da_devolucao(emprestimo_id: UUID, acesso: Consultar, conexao: Banco) -> Response:
     with conexao.cursor() as cur:
-        _um(cur, acesso.conta_alvo, emprestimo_id)
+        _um(cur, acesso, emprestimo_id)
         return foto_salva(cur, SQL_FOTO_DEVOLUCAO, emprestimo_id)
 
 
 @router.get("/{emprestimo_id}/foto-aviso", response_class=Response)
 def foto_do_aviso(emprestimo_id: UUID, acesso: Consultar, conexao: Banco) -> Response:
     with conexao.cursor() as cur:
-        _um(cur, acesso.conta_alvo, emprestimo_id)
+        _um(cur, acesso, emprestimo_id)
         return foto_salva(cur, SQL_FOTO_AVISO, emprestimo_id)
 
 
@@ -301,7 +326,7 @@ def informar_devolucao(
     dono confirma (registrando a devolução com a data informada) ou recusa."""
     hoje = hoje_brasilia(agora)
     with conexao.cursor() as cur:
-        linha = _um(cur, acesso.conta_alvo, emprestimo_id)
+        linha = _um(cur, acesso, emprestimo_id)
         cur.execute("SELECT 1 FROM emprestimo WHERE id = %s FOR UPDATE", (emprestimo_id,))
         if linha["encerramento"] is not None:
             raise ErroRegra(MSG_ENCERRADO, status.HTTP_409_CONFLICT)
@@ -327,4 +352,4 @@ def informar_devolucao(
             " informado_por = EXCLUDED.informado_por, informado_em = EXCLUDED.informado_em, recusado_em = NULL",
             (emprestimo_id, ler_data(data), texto(comentario) or None, tratada.conteudo, acesso.conta["id"], agora),
         )
-        return _itens(cur, [_um(cur, acesso.conta_alvo, emprestimo_id)], agora)[0]
+        return _itens(cur, [_um(cur, acesso, emprestimo_id)], agora, acesso.comunidade.id)[0]

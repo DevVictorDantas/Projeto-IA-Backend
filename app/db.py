@@ -3,6 +3,7 @@
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from uuid import UUID
 
 import psycopg2
 from psycopg2.extensions import connection as Conexao, parse_dsn
@@ -82,6 +83,17 @@ def padrao_like(texto: str) -> str:
     """
     escapado = texto.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escapado}%"
+
+
+def definir_comunidade(conexao: Conexao, comunidade_id: UUID) -> None:
+    """Define a comunidade do pedido para o RLS (RN99): grava app.comunidade_id na transação atual.
+
+    Com set_config(..., true) o valor vale só até o fim da transação (commit ou rollback), então
+    nunca passa de um pedido para outro. As políticas isolamento_comunidade (schema.sql) só mostram
+    e só aceitam linhas com essa comunidade_id; sem a variável, nenhuma linha.
+    """
+    with conexao.cursor() as cur:
+        cur.execute("SELECT set_config('app.comunidade_id', %s, true)", (str(comunidade_id),))
 
 
 def get_conexao() -> Iterator[Conexao]:

@@ -132,8 +132,7 @@ CREATE INDEX IF NOT EXISTS contato_conta_idx ON contato (conta_id);
 -- Quem pegou emprestado usa o sistema: o contato fica ligado à conta da pessoa depois que ela usa
 -- o código de convite gerado pelo dono. Uma conta liga a no máximo um contato de cada dono.
 ALTER TABLE contato ADD COLUMN IF NOT EXISTS conta_ligada_id uuid REFERENCES conta (id) ON DELETE SET NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS contato_ligacao_unica ON contato (conta_id, conta_ligada_id)
-    WHERE conta_ligada_id IS NOT NULL;
+-- (o índice único da ligação é por comunidade: contato_ligacao_unica_comunidade, no fim do arquivo)
 CREATE INDEX IF NOT EXISTS contato_conta_ligada_idx ON contato (conta_ligada_id);
 
 -- Convite do contato: código de uso único, válido por 7 dias; gerar de novo troca o código.
@@ -288,7 +287,7 @@ CREATE TABLE IF NOT EXISTS data_nao_util (
     CONSTRAINT dnu_nome_tamanho CHECK (char_length(nome) BETWEEN 1 AND 60),
     CONSTRAINT dnu_justificativa_tamanho CHECK (char_length(justificativa) <= 200)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS data_nao_util_unica ON data_nao_util (conta_id, data);   -- RN78: sem data repetida
+-- RN78: sem data repetida — índice data_nao_util_unica_comunidade, por comunidade, no fim do arquivo.
 -- Período (vários dias de feriado): data = inicial, data_fim = final (NULL = um dia só). A API impede
 -- que períodos e datas da conta se sobreponham.
 ALTER TABLE data_nao_util ADD COLUMN IF NOT EXISTS data_fim date
@@ -318,5 +317,253 @@ CREATE TABLE IF NOT EXISTS ponto_facultativo_data (
     CONSTRAINT pfd_chave CHECK (chave IN ('carnaval', 'cinzas', 'corpus_christi')),
     CONSTRAINT pfd_datas CHECK (cardinality(datas) BETWEEN 1 AND 2)
 );
+
+-- =============================================================================
+-- Comunidades (multi-tenant). Cada conta participa de comunidades (participacao, com papel e
+-- situação); todos os dados ficam numa comunidade (comunidade_id) e o PostgreSQL isola as
+-- comunidades com Row-Level Security: a API define app.comunidade_id na transação do pedido e
+-- cada tabela de dados só mostra e só aceita linhas dessa comunidade. conta, comunidade e
+-- participacao são tabelas de plataforma, fora do RLS (filtradas no código).
+-- Tudo idempotente, nesta ordem: detecção do banco antigo -> tabelas novas -> coluna da conta -> comunidade inicial e
+-- participações (migração de bancos em uso) -> comunidade_id nas tabelas de dados -> FKs
+-- compostas -> permissões por comunidade -> índices únicos por comunidade -> RLS por último.
+-- =============================================================================
+
+-- Banco no formato antigo (de antes das comunidades) = ainda não tem a tabela participacao e já
+-- tem contas. Detectado uma vez, ANTES de criar as tabelas novas, e guardado só nesta transação.
+-- Só nesse caso a migração cria a "Comunidade inicial" e as participações. Instalação nova nunca
+-- cria comunidade sozinha (a plataforma cria pelo POST /comunidades), nem quando todas as
+-- comunidades forem apagadas.
+DO $$ BEGIN
+    IF to_regclass('public.participacao') IS NULL AND EXISTS (SELECT 1 FROM conta) THEN
+        PERFORM set_config('empresta.migrar_banco_antigo', 'sim', true);
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS comunidade (
+    id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    nome      text        NOT NULL,
+    ativa     boolean     NOT NULL DEFAULT true,
+    criado_em timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS comunidade_nome_unico ON comunidade (lower(nome));  -- sem diferenciar maiúsculas
+
+-- Participação da conta numa comunidade. Os pontos facultativos (RN57) são por participação:
+-- o calendário do dono é por comunidade.
+CREATE TABLE IF NOT EXISTS participacao (
+    id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    conta_id                uuid                  NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
+    comunidade_id           uuid                  NOT NULL REFERENCES comunidade (id) ON DELETE CASCADE,
+    papel                   papel_comunidade      NOT NULL DEFAULT 'Membro',
+    situacao                situacao_participacao NOT NULL DEFAULT 'Pendente',
+    pedido_em               timestamptz           NOT NULL DEFAULT now(),
+    decidido_em             timestamptz,
+    decidido_por            uuid REFERENCES conta (id) ON DELETE SET NULL,
+    carnaval_nao_util       boolean               NOT NULL DEFAULT true,   -- RN57, RN58
+    cinzas_nao_util         boolean               NOT NULL DEFAULT false,  -- RN57, RN58
+    corpus_christi_nao_util boolean               NOT NULL DEFAULT true,   -- RN57, RN58
+    CONSTRAINT participacao_unica UNIQUE (conta_id, comunidade_id)
+);
+CREATE INDEX IF NOT EXISTS participacao_comunidade_idx ON participacao (comunidade_id, situacao);
+
+-- Permissões por papel e módulo, por comunidade (substitui permissao_perfil, que fica sem uso).
+-- Mesmas marcas da permissao_perfil (ver acima).
+CREATE TABLE IF NOT EXISTS permissao_papel (
+    comunidade_id  uuid             NOT NULL REFERENCES comunidade (id) ON DELETE CASCADE
+                                    DEFAULT nullif(current_setting('app.comunidade_id', true), '')::uuid,
+    papel          papel_comunidade NOT NULL,
+    modulo         modulo_permissao NOT NULL,
+    cadastrar      boolean          NOT NULL DEFAULT true,
+    consultar      boolean          NOT NULL DEFAULT true,
+    editar         boolean          NOT NULL DEFAULT true,
+    excluir        boolean          NOT NULL DEFAULT true,
+    exclusivo_dono boolean          NOT NULL DEFAULT false,
+    PRIMARY KEY (comunidade_id, papel, modulo)
+);
+
+-- O perfil da conta deixa de valer; o que fica na conta é ser (ou não) administrador da plataforma.
+ALTER TABLE conta ADD COLUMN IF NOT EXISTS administrador_plataforma boolean NOT NULL DEFAULT false;
+
+-- Migração do banco no formato antigo (detectado no início desta seção): cria a
+-- "Comunidade inicial" e dá a cada conta uma participação Aprovada nela (Administrador ->
+-- Administrador e administrador da plataforma; Dono e Contato -> Membro), com os pontos
+-- facultativos da conta. Roda uma vez só: depois disso a tabela participacao existe, e uma conta
+-- sem participação (pedido recusado) nunca é aprovada sozinha numa nova subida da API.
+DO $$
+DECLARE
+    v_inicial uuid;
+BEGIN
+    IF current_setting('empresta.migrar_banco_antigo', true) = 'sim' THEN
+        INSERT INTO comunidade (nome) VALUES ('Comunidade inicial') RETURNING id INTO v_inicial;
+        INSERT INTO participacao (conta_id, comunidade_id, papel, situacao, decidido_em,
+                                  carnaval_nao_util, cinzas_nao_util, corpus_christi_nao_util)
+        SELECT id, v_inicial,
+               CASE WHEN perfil = 'Administrador' THEN 'Administrador' ELSE 'Membro' END::papel_comunidade,
+               'Aprovada', now(), carnaval_nao_util, cinzas_nao_util, corpus_christi_nao_util
+        FROM conta
+        ON CONFLICT (conta_id, comunidade_id) DO NOTHING;
+        UPDATE conta SET administrador_plataforma = true WHERE perfil = 'Administrador';
+        -- lido adiante (cópia das permissões); vale só nesta transação
+        PERFORM set_config('empresta.comunidade_inicial_criada', v_inicial::text, true);
+    END IF;
+END $$;
+
+-- comunidade_id em todas as tabelas de dados (inclusive nas filhas, para que a política de cada
+-- tabela não dependa de junção). Linhas antigas vão para a comunidade inicial (criada na migração);
+-- depois NOT NULL e o padrão = comunidade do pedido (app.comunidade_id).
+DO $$
+DECLARE
+    t         text;
+    v_inicial uuid := nullif(current_setting('empresta.comunidade_inicial_criada', true), '')::uuid;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['objeto', 'objeto_foto', 'contato', 'convite_contato', 'emprestimo', 'renovacao',
+                             'aviso_devolucao', 'emprestimo_foto_devolucao', 'data_nao_util',
+                             'ponto_facultativo_ajuste', 'ponto_facultativo_data', 'tentativa_convite'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                       WHERE attrelid = t::regclass AND attname = 'comunidade_id' AND NOT attisdropped) THEN
+            EXECUTE format('ALTER TABLE %I ADD COLUMN comunidade_id uuid'
+                           ' REFERENCES comunidade (id) ON DELETE CASCADE', t);
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_attribute
+                   WHERE attrelid = t::regclass AND attname = 'comunidade_id' AND NOT attnotnull) THEN
+            EXECUTE format('UPDATE %I SET comunidade_id = $1 WHERE comunidade_id IS NULL', t) USING v_inicial;
+            IF t = 'tentativa_convite' THEN
+                -- tentativas sem conta (por IP) num banco sem nenhuma conta: registro de 1 hora, descartável
+                DELETE FROM tentativa_convite WHERE comunidade_id IS NULL;
+            END IF;
+            EXECUTE format('ALTER TABLE %I ALTER COLUMN comunidade_id SET NOT NULL', t);
+            EXECUTE format('ALTER TABLE %I ALTER COLUMN comunidade_id'
+                           ' SET DEFAULT nullif(current_setting(''app.comunidade_id'', true), '''')::uuid', t);
+        END IF;
+        EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (comunidade_id)', t || '_comunidade_idx', t);
+    END LOOP;
+END $$;
+
+-- FKs compostas (padrão de contato_id_conta_unico, RN73): o filho fica na mesma comunidade do pai.
+-- Cada uma só é criada se faltar em pg_constraint (sem ALTER TABLE, e sem o bloqueio dele, a cada subida).
+DO $$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN SELECT * FROM (VALUES
+        ('objeto', 'objeto_id_comunidade_unico', 'UNIQUE (id, comunidade_id)'),
+        ('contato', 'contato_id_comunidade_unico', 'UNIQUE (id, comunidade_id)'),
+        ('emprestimo', 'emprestimo_id_comunidade_unico', 'UNIQUE (id, comunidade_id)'),
+        ('emprestimo', 'emp_objeto_mesma_comunidade',
+         'FOREIGN KEY (objeto_id, comunidade_id) REFERENCES objeto (id, comunidade_id) ON DELETE CASCADE'),
+        ('emprestimo', 'emp_contato_mesma_comunidade',
+         'FOREIGN KEY (contato_id, comunidade_id) REFERENCES contato (id, comunidade_id) ON DELETE SET NULL (contato_id)'),
+        ('objeto_foto', 'foto_objeto_mesma_comunidade',
+         'FOREIGN KEY (objeto_id, comunidade_id) REFERENCES objeto (id, comunidade_id) ON DELETE CASCADE'),
+        ('renovacao', 'ren_emprestimo_mesma_comunidade',
+         'FOREIGN KEY (emprestimo_id, comunidade_id) REFERENCES emprestimo (id, comunidade_id) ON DELETE CASCADE'),
+        ('aviso_devolucao', 'aviso_emprestimo_mesma_comunidade',
+         'FOREIGN KEY (emprestimo_id, comunidade_id) REFERENCES emprestimo (id, comunidade_id) ON DELETE CASCADE'),
+        ('emprestimo_foto_devolucao', 'fotodev_emprestimo_mesma_comunidade',
+         'FOREIGN KEY (emprestimo_id, comunidade_id) REFERENCES emprestimo (id, comunidade_id) ON DELETE CASCADE'),
+        ('convite_contato', 'convite_contato_mesma_comunidade',
+         'FOREIGN KEY (contato_id, comunidade_id) REFERENCES contato (id, comunidade_id) ON DELETE CASCADE')
+    ) AS c (tabela, nome, definicao) LOOP  -- na ordem: os únicos antes das FKs que os usam
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = r.tabela::regclass AND conname = r.nome) THEN
+            EXECUTE format('ALTER TABLE %I ADD CONSTRAINT %I ', r.tabela, r.nome) || r.definicao;
+        END IF;
+    END LOOP;
+END $$;
+
+-- Permissões padrão de uma comunidade (gravadas só se a linha faltar). Administrador: tudo, com
+-- exclusivo dono. Membro: os 4 módulos do dono como o antigo perfil Dono (só os próprios dados) e
+-- "Peguei emprestado" com cadastrar e consultar. Com o RLS forçado, a gravação só passa na
+-- comunidade da variável: a função define app.comunidade_id para p_comunidade e volta ao valor
+-- anterior (só grava padrões que faltam; não lê nem altera dados de outra comunidade).
+CREATE OR REPLACE FUNCTION criar_permissoes_padrao(p_comunidade uuid) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    anterior text := current_setting('app.comunidade_id', true);
+BEGIN
+    PERFORM set_config('app.comunidade_id', p_comunidade::text, true);
+    INSERT INTO permissao_papel (comunidade_id, papel, modulo, cadastrar, consultar, editar, excluir, exclusivo_dono)
+    SELECT p_comunidade, p, m,
+           true,
+           true,
+           p = 'Administrador' OR m <> 'peguei_emprestado',
+           p = 'Administrador' OR m <> 'peguei_emprestado',
+           p = 'Administrador'
+    FROM unnest(enum_range(NULL::papel_comunidade)) AS p, unnest(enum_range(NULL::modulo_permissao)) AS m
+    ON CONFLICT (comunidade_id, papel, modulo) DO NOTHING;
+    PERFORM set_config('app.comunidade_id', coalesce(anterior, ''), true);
+END $$;
+
+-- Na migração, a comunidade inicial herda as permissões que o administrador marcou
+-- (Administrador -> Administrador, Dono -> Membro); o perfil Contato não tem equivalente.
+DO $$
+DECLARE
+    v_inicial uuid := nullif(current_setting('empresta.comunidade_inicial_criada', true), '')::uuid;
+    anterior  text := current_setting('app.comunidade_id', true);
+BEGIN
+    IF v_inicial IS NOT NULL THEN
+        PERFORM set_config('app.comunidade_id', v_inicial::text, true);
+        INSERT INTO permissao_papel (comunidade_id, papel, modulo, cadastrar, consultar, editar, excluir, exclusivo_dono)
+        SELECT v_inicial,
+               CASE WHEN perfil = 'Administrador' THEN 'Administrador' ELSE 'Membro' END::papel_comunidade,
+               modulo, cadastrar, consultar, editar, excluir, exclusivo_dono
+        FROM permissao_perfil
+        WHERE perfil IN ('Administrador', 'Dono')
+        ON CONFLICT (comunidade_id, papel, modulo) DO NOTHING;
+        PERFORM set_config('app.comunidade_id', coalesce(anterior, ''), true);
+    END IF;
+END $$;
+
+DO $$
+DECLARE
+    c uuid;
+BEGIN
+    FOR c IN SELECT id FROM comunidade LOOP
+        PERFORM criar_permissoes_padrao(c);
+    END LOOP;
+END $$;
+
+-- Unicidade que era por conta passa a ser por comunidade (o calendário e as ligações do dono são
+-- por comunidade).
+DROP INDEX IF EXISTS data_nao_util_unica;
+CREATE UNIQUE INDEX IF NOT EXISTS data_nao_util_unica_comunidade ON data_nao_util (comunidade_id, conta_id, data);  -- RN78
+DROP INDEX IF EXISTS contato_ligacao_unica;
+CREATE UNIQUE INDEX IF NOT EXISTS contato_ligacao_unica_comunidade ON contato (comunidade_id, conta_id, conta_ligada_id)
+    WHERE conta_ligada_id IS NOT NULL;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+                   WHERE i.indrelid = 'ponto_facultativo_ajuste'::regclass AND i.indisprimary AND a.attname = 'comunidade_id') THEN
+        ALTER TABLE ponto_facultativo_ajuste DROP CONSTRAINT IF EXISTS ponto_facultativo_ajuste_pkey,
+            ADD CONSTRAINT ponto_facultativo_ajuste_pkey PRIMARY KEY (comunidade_id, conta_id, chave);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+                   WHERE i.indrelid = 'ponto_facultativo_data'::regclass AND i.indisprimary AND a.attname = 'comunidade_id') THEN
+        ALTER TABLE ponto_facultativo_data DROP CONSTRAINT IF EXISTS ponto_facultativo_data_pkey,
+            ADD CONSTRAINT ponto_facultativo_data_pkey PRIMARY KEY (comunidade_id, conta_id, chave, ano);
+    END IF;
+END $$;
+
+-- Por último, o RLS: ENABLE e FORCE (a API conecta como dona das tabelas, que sem FORCE ignora as
+-- políticas). Uma política por tabela, para leitura e escrita; sem a variável, nenhuma linha
+-- aparece e nenhuma gravação passa. Ações referenciais (ON DELETE CASCADE) não passam pelo RLS.
+DO $$
+DECLARE
+    t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['objeto', 'objeto_foto', 'contato', 'convite_contato', 'emprestimo', 'renovacao',
+                             'aviso_devolucao', 'emprestimo_foto_devolucao', 'data_nao_util',
+                             'ponto_facultativo_ajuste', 'ponto_facultativo_data', 'tentativa_convite',
+                             'permissao_papel'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = t::regclass AND relrowsecurity AND relforcerowsecurity) THEN
+            EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+            EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_policies
+                       WHERE schemaname = current_schema() AND tablename = t AND policyname = 'isolamento_comunidade') THEN
+            EXECUTE format('CREATE POLICY isolamento_comunidade ON %I'
+                           ' USING (comunidade_id = nullif(current_setting(''app.comunidade_id'', true), '''')::uuid)'
+                           ' WITH CHECK (comunidade_id = nullif(current_setting(''app.comunidade_id'', true), '''')::uuid)', t);
+        END IF;
+    END LOOP;
+END $$;
 
 COMMIT;

@@ -4,8 +4,8 @@ import io
 
 from PIL import Image
 
-from conftest import entrar_api
-from test_acervo import emprestar, erro, novo_contato, novo_objeto
+from conftest import entrar_api, na_comunidade
+from test_acervo import emprestar, erro, mudar_permissao, novo_contato, novo_objeto
 
 
 def png(cor=(200, 50, 50), tamanho=(120, 90)) -> bytes:
@@ -125,19 +125,15 @@ def test_admin_envia_e_ve_na_conta_escolhida(dono, criar_conta):
     assert dono.get(f"/objetos/{objeto}/foto").status_code == 200
 
 
-def test_enviar_e_remover_exigem_editar_e_ver_exige_consultar(dono, criar_conta):
-    admin = admin_de(criar_conta)
+def test_enviar_e_remover_exigem_editar_e_ver_exige_consultar(dono, banco):
     objeto = novo_objeto(dono, "Dom Casmurro")
     enviar(dono, objeto)
-    marcas = admin.get("/permissoes/Dono").json()
-    marcas["objetos"]["editar"] = False
-    admin.put("/permissoes/Dono", json=marcas)
+    mudar_permissao(banco, dono.comunidade_id, "objetos", editar=False)  # papel Membro
     proibido = "Você não tem permissão para esta ação"
     assert erro(enviar(dono, objeto), 403) == proibido
     assert erro(dono.delete(f"/objetos/{objeto}/foto"), 403) == proibido
     assert dono.get(f"/objetos/{objeto}/foto").status_code == 200
-    marcas["objetos"]["consultar"] = False
-    admin.put("/permissoes/Dono", json=marcas)
+    mudar_permissao(banco, dono.comunidade_id, "objetos", consultar=False)
     assert erro(dono.get(f"/objetos/{objeto}/foto"), 403) == proibido
 
 
@@ -145,6 +141,6 @@ def test_excluir_o_objeto_apaga_a_foto(dono, banco):
     objeto = novo_objeto(dono, "Dom Casmurro")
     enviar(dono, objeto)
     assert dono.delete(f"/objetos/{objeto}").status_code == 204
-    with banco.cursor() as cur:
+    with na_comunidade(banco, dono.comunidade_id) as cur:
         cur.execute("SELECT count(*) AS n FROM objeto_foto")
         assert cur.fetchone()["n"] == 0

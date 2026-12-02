@@ -23,9 +23,9 @@ cp .env.example .env      # preencha a senha do banco, o administrador inicial e
 uvicorn app.main:app --reload
 ```
 
-Ao subir, a API cria no banco as tabelas que faltarem e o primeiro administrador (definido no `.env`), se ainda não houver um. O que já existe, inclusive os dados, não é alterado: num banco vazio ela cria tudo; num banco em uso, só as tabelas novas. A documentação interativa fica em http://localhost:8000/docs.
+Ao subir, a API cria no banco as tabelas que faltarem e o primeiro administrador da plataforma (definido no `.env`), se ainda não houver um. O que já existe, inclusive os dados, não é alterado: num banco vazio ela cria tudo; num banco em uso, só as tabelas novas. Num banco que já tinha dados (formato anterior às comunidades), a subida migra tudo para a **Comunidade inicial**, sem perda: as contas viram membros dela (as de administrador também viram administradoras da plataforma), e repetir a subida não muda nada. O isolamento entre comunidades (cabeçalho `X-Comunidade` + Row-Level Security) não exige configuração extra de setup, desde que o usuário do banco seja o dono das tabelas e não seja superusuário nem tenha `BYPASSRLS` (é o caso do usuário local e do Neon). A documentação interativa fica em http://localhost:8000/docs.
 
-Só três rotas funcionam sem login: `POST /auth/entrar`, `POST /auth/criar-conta` (o visitante cria a própria conta, como dono — perfil Dono — ou como quem pegou emprestado — perfil Contato) e `GET /saude`. Todas as outras exigem o token (RN01); o teste `tests/test_rotas_protegidas.py` garante isso.
+Só quatro rotas funcionam sem login: `POST /auth/entrar`, `POST /auth/criar-conta` (o visitante cria a própria conta escolhendo a comunidade, e o administrador dela aprova o cadastro), `GET /comunidades/busca` (a busca dessa escolha) e `GET /saude`. Todas as outras exigem o token (RN01); o teste `tests/test_rotas_protegidas.py` garante isso.
 
 ### Recomeçar o banco do zero
 
@@ -68,10 +68,10 @@ O banco fica no **Neon**, a API no **Render** e o frontend na **Vercel** (README
    - verificação de saúde em `/saude`;
    - `JWT_SECRET` gerado pelo Render;
    - documentação desligada (`API_DOCS=0`);
-   - `API_ATRAS_DE_PROXY=1`: o IP do visitante vem do proxy do Render (limite de tentativas de código de convite).
+   - `API_ATRAS_DE_PROXY=1`: o IP do visitante vem do proxy do Render.
 2. Preencha as variáveis pedidas:
    - `DATABASE_URL`: a connection string do Neon (passo 1).
-   - `ADMIN_EMAIL`, `ADMIN_USERNAME`, `ADMIN_SENHA`: o primeiro administrador. Use uma senha forte, de 8 a 72 caracteres, diferente da de desenvolvimento.
+   - `ADMIN_EMAIL`, `ADMIN_USERNAME`, `ADMIN_SENHA`: o primeiro administrador da plataforma. Use uma senha forte, de 8 a 72 caracteres, diferente da de desenvolvimento.
    - `FRONTEND_ORIGENS`: o endereço do frontend na Vercel, sem barra no fim (ex.: `https://empresta-ai.vercel.app`). Se ainda não souber, coloque um provisório e troque depois do passo 3. Mais de um endereço, separe por vírgula.
 3. Depois do deploy, abra `https://<sua-api>.onrender.com/saude`. A resposta deve ser `{"api":"ok","banco":"ok"}`.
 
