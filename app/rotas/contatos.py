@@ -71,7 +71,7 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
     ligacoes = {linha["id"]: linha for linha in cur.fetchall()}
     cur.execute(
         "SELECT contato_id, conta_id, data_emprestimo, data_limite, encerramento FROM emprestimo"
-        " WHERE contato_id = ANY(%s)",
+        " WHERE contato_id = ANY(%s) AND cancelado_em IS NULL",
         (ids,),
     )
     emprestimos = cur.fetchall()
@@ -205,7 +205,7 @@ def excluir(
     with conexao.cursor() as cur:
         _buscar(cur, contato_id, acesso)
         cur.execute("SELECT id FROM contato WHERE id = %s FOR UPDATE", (contato_id,))
-        cur.execute("SELECT 1 FROM emprestimo WHERE contato_id = %s AND encerramento IS NULL", (contato_id,))
+        cur.execute("SELECT 1 FROM emprestimo WHERE contato_id = %s AND encerramento IS NULL AND cancelado_em IS NULL", (contato_id,))
         if cur.fetchone():
             raise ErroRegra(MSG_EM_ABERTO, status.HTTP_409_CONFLICT)
         # RN55. LACUNA: só os campos que tinham texto passam a exibir "Texto removido junto com o contato".

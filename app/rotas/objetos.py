@@ -25,6 +25,7 @@ from app.servicos import (
     momento_atual,
     objeto_com_status,
     recusar_se,
+    situacoes_de_objeto,
     textos_livres,
 )
 
@@ -82,6 +83,7 @@ def listar(
     agora: Agora,
     categoria: Annotated[str | None, Query(description="Filtro por categoria (HU03)")] = None,
     busca: Annotated[str | None, Query(max_length=100, description="Busca por nome — FORA DA ESPEC")] = None,
+    situacao: Annotated[list[str] | None, Query(description="Disponível, Emprestado ou Extraviado (repetível)")] = None,
 ) -> dict:
     """HU03 — lista com status calculado (RN10), filtro por categoria e busca por nome.
 
@@ -89,6 +91,7 @@ def listar(
     sem diferenciar maiúsculas nem acentos, e combina com o filtro de categoria (como no protótipo).
     """
     hoje = hoje_brasilia(agora)
+    situacoes = situacoes_de_objeto(situacao)
     condicao, params = acesso.filtro_conta("o.conta_id")
     filtros = [condicao]
     if categoria:
@@ -100,12 +103,14 @@ def listar(
         linhas = cur.fetchall()
         confs = confs_das_contas(cur, (linha["conta_id"] for linha in linhas), acesso.comunidade.id)
     itens = [objeto_com_status(linha, hoje, confs[linha["conta_id"]]) for linha in linhas]
+    if situacoes:
+        itens = [item for item in itens if item["status"] in situacoes]
     termo = _normalizar(texto(busca))
     if termo:
         itens = [item for item in itens if termo in _normalizar(item["nome"])]
     mensagem = None
     if not itens:
-        mensagem = MSG_BUSCA_VAZIA if (termo or categoria) else MSG_LISTA_VAZIA
+        mensagem = MSG_BUSCA_VAZIA if (termo or categoria or situacoes) else MSG_LISTA_VAZIA
     return {"itens": itens, "mensagem": mensagem, "categorias": CATEGORIAS}
 
 
@@ -173,7 +178,7 @@ def excluir(
     with conexao.cursor() as cur:
         _buscar(cur, objeto_id, acesso)
         cur.execute("SELECT id FROM objeto WHERE id = %s FOR UPDATE", (objeto_id,))
-        cur.execute("SELECT 1 FROM emprestimo WHERE objeto_id = %s AND encerramento IS NULL", (objeto_id,))
+        cur.execute("SELECT 1 FROM emprestimo WHERE objeto_id = %s AND encerramento IS NULL AND cancelado_em IS NULL", (objeto_id,))
         if cur.fetchone():
             raise ErroRegra(MSG_EMPRESTADO, status.HTTP_409_CONFLICT)
         cur.execute("DELETE FROM objeto WHERE id = %s", (objeto_id,))
@@ -276,6 +281,7 @@ def historico(
                 "data_emprestimo": linha["data_emprestimo"],
                 "data_limite": linha["data_limite"],  # data limite final (com renovações)
                 "data_encerramento": encerramento,
+                "cancelado_em": linha["cancelado_em"],
                 "situacao": sit.value,
                 "tempo_emprestado": tempo_emprestado(emp, hoje),  # RN52, em dias
                 "houve_atraso": houve_atraso(emp, hoje, conf),  # RN53

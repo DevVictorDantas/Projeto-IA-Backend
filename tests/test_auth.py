@@ -38,7 +38,7 @@ def test_entrar_com_email(victor):
     assert corpo["token_type"] == "bearer"
     assert corpo["conta"] == {
         "id": str(victor["id"]), "email": "victor@exemplo.com", "username": "victor", "administrador_plataforma": False,
-        "comunidades": [{"id": str(victor["comunidade_id"]), "nome": "Comunidade teste", "papel": "Membro", "modulos": MODULOS}],
+        "comunidades": [{"id": str(victor["comunidade_id"]), "nome": "Comunidade teste", "papel": "Membro", "modulos": MODULOS, "pessoal": False, "convidado": False}],
         "pendentes": [],
     }
 
@@ -317,8 +317,8 @@ def test_entrar_devolve_comunidades(criar_conta, banco):
     assert "perfil" not in conta and "modulos" not in conta
     assert conta["administrador_plataforma"] is False
     assert conta["comunidades"] == [
-        {"id": str(alfa["id"]), "nome": "alfa", "papel": "Membro", "modulos": MODULOS[1:]},
-        {"id": str(beta["id"]), "nome": "Beta", "papel": "Administrador", "modulos": MODULOS},
+        {"id": str(alfa["id"]), "nome": "alfa", "papel": "Membro", "modulos": MODULOS[1:], "pessoal": False, "convidado": False},
+        {"id": str(beta["id"]), "nome": "Beta", "papel": "Administrador", "modulos": MODULOS, "pessoal": False, "convidado": False},
     ]
     assert conta["pendentes"] == [{"id": str(gama["id"]), "nome": "Gama"}]
     eu = cliente.get("/auth/eu", headers=cabecalho(resposta.json()["access_token"]))
@@ -350,9 +350,9 @@ def test_plataforma_ve_todas_as_comunidades(criar_conta, banco, comunidade):
     conta = resposta.json()["conta"]
     assert conta["administrador_plataforma"] is True
     assert conta["comunidades"] == [
-        {"id": str(alfa["id"]), "nome": "Alfa", "papel": "Administrador", "modulos": MODULOS},
-        {"id": str(beta["id"]), "nome": "Beta", "papel": "Administrador", "modulos": MODULOS},
-        {"id": str(comunidade["id"]), "nome": "Comunidade teste", "papel": "Administrador", "modulos": MODULOS},
+        {"id": str(alfa["id"]), "nome": "Alfa", "papel": "Administrador", "modulos": MODULOS, "pessoal": False, "convidado": False},
+        {"id": str(beta["id"]), "nome": "Beta", "papel": "Administrador", "modulos": MODULOS, "pessoal": False, "convidado": False},
+        {"id": str(comunidade["id"]), "nome": "Comunidade teste", "papel": "Administrador", "modulos": MODULOS, "pessoal": False, "convidado": False},
     ]
 
 

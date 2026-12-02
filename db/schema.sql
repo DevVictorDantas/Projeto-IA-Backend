@@ -231,11 +231,16 @@ CREATE TABLE IF NOT EXISTS emprestimo (
             AND dias_atraso_devolucao IS NULL)
     )
 );
--- RN05: no máximo um empréstimo em aberto por objeto
-CREATE UNIQUE INDEX IF NOT EXISTS emprestimo_um_aberto_por_objeto ON emprestimo (objeto_id) WHERE encerramento IS NULL;
+-- Cancelamento (substitui a exclusão): o empréstimo fica salvo, mas deixa de contar para tudo.
+ALTER TABLE emprestimo ADD COLUMN IF NOT EXISTS cancelado_em  timestamptz;
+ALTER TABLE emprestimo ADD COLUMN IF NOT EXISTS cancelado_por uuid REFERENCES conta (id);
+-- RN05: no máximo um empréstimo em aberto (nem encerrado, nem cancelado) por objeto
+DROP INDEX IF EXISTS emprestimo_um_aberto_por_objeto;
+CREATE UNIQUE INDEX IF NOT EXISTS emprestimo_um_aberto_por_objeto ON emprestimo (objeto_id)
+    WHERE encerramento IS NULL AND cancelado_em IS NULL;
 CREATE INDEX IF NOT EXISTS emprestimo_objeto_idx  ON emprestimo (objeto_id, data_emprestimo DESC);   -- histórico (RN50), RN16
 CREATE INDEX IF NOT EXISTS emprestimo_contato_idx ON emprestimo (contato_id) WHERE contato_id IS NOT NULL;  -- RN11, RN20
-CREATE INDEX IF NOT EXISTS emprestimo_abertos_idx ON emprestimo (conta_id, data_limite) WHERE encerramento IS NULL;  -- painel (RN44), lista (RN43)
+CREATE INDEX IF NOT EXISTS emprestimo_abertos_idx ON emprestimo (conta_id, data_limite) WHERE encerramento IS NULL AND cancelado_em IS NULL;  -- painel (RN44), lista (RN43)
 
 -- -----------------------------------------------------------------------------
 -- Renovação
@@ -347,6 +352,13 @@ CREATE TABLE IF NOT EXISTS comunidade (
     criado_em timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS comunidade_nome_unico ON comunidade (lower(nome));  -- sem diferenciar maiúsculas
+
+-- Uso pessoal: comunidade criada automaticamente para UMA conta (a administradora e única participante),
+-- para o dono controlar os próprios empréstimos sem entrar em nenhuma comunidade. Na tela chama-se
+-- "Uso pessoal"; nunca aparece como comunidade (busca, pedido de participação).
+ALTER TABLE comunidade ADD COLUMN IF NOT EXISTS pessoal boolean NOT NULL DEFAULT false;
+ALTER TABLE comunidade ADD COLUMN IF NOT EXISTS dono_pessoal_id uuid REFERENCES conta (id) ON DELETE CASCADE;
+CREATE UNIQUE INDEX IF NOT EXISTS comunidade_pessoal_unica ON comunidade (dono_pessoal_id) WHERE pessoal;  -- um por conta
 
 -- Participação da conta numa comunidade. Os pontos facultativos (RN57) são por participação:
 -- o calendário do dono é por comunidade.
@@ -470,6 +482,95 @@ BEGIN
     END LOOP;
 END $$;
 
+-- Pedidos "Quero pegar": um membro pede um objeto de outro; o dono aprova ou recusa (não cria empréstimo).
+-- Tabela nova, já com comunidade_id (e FK composta: o pedido fica na mesma comunidade do objeto).
+CREATE TABLE IF NOT EXISTS pedido_emprestimo (
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    comunidade_id uuid            NOT NULL REFERENCES comunidade (id) ON DELETE CASCADE
+                                  DEFAULT nullif(current_setting('app.comunidade_id', true), '')::uuid,
+    objeto_id     uuid            NOT NULL,
+    conta_id      uuid            NOT NULL REFERENCES conta (id) ON DELETE CASCADE,  -- quem pede
+    situacao      situacao_pedido NOT NULL DEFAULT 'Pendente',
+    pedido_em     timestamptz     NOT NULL DEFAULT now(),
+    respondido_em timestamptz,
+    CONSTRAINT pedido_objeto_mesma_comunidade FOREIGN KEY (objeto_id, comunidade_id)
+        REFERENCES objeto (id, comunidade_id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pedido_pendente_unico ON pedido_emprestimo (objeto_id, conta_id) WHERE situacao = 'Pendente';
+CREATE INDEX IF NOT EXISTS pedido_objeto_idx ON pedido_emprestimo (objeto_id, pedido_em);
+CREATE INDEX IF NOT EXISTS pedido_conta_idx ON pedido_emprestimo (conta_id, pedido_em DESC);
+CREATE INDEX IF NOT EXISTS pedido_emprestimo_comunidade_idx ON pedido_emprestimo (comunidade_id);
+
+-- Convidado (quem pegou emprestado, ligado a um contato por código): acesso só à área "Peguei emprestado"
+-- da comunidade do contato. `contato` e `convite_contato` ficam sob RLS e a comunidade só é conhecida
+-- depois de achar a ligação/o código; por isso estas duas tabelas ficam FORA do RLS e guardam só ids
+-- e o código (nenhum dado do dono). Todo dado continua sendo lido com app.comunidade_id definido e
+-- filtrado por comunidade no código. São mantidas por gatilhos nas tabelas de origem (cobrem a
+-- ligação, o "Desfazer ligação", a exclusão do contato e as exclusões em cascata) e preenchidas
+-- para os dados já existentes no fim deste arquivo.
+CREATE TABLE IF NOT EXISTS ligacao_convidado (
+    contato_id    uuid PRIMARY KEY,
+    conta_id      uuid        NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
+    comunidade_id uuid        NOT NULL REFERENCES comunidade (id) ON DELETE CASCADE,
+    ligado_em     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ligacao_convidado_conta_idx ON ligacao_convidado (conta_id, comunidade_id);
+
+CREATE TABLE IF NOT EXISTS convite_indice (
+    codigo        text PRIMARY KEY,
+    comunidade_id uuid NOT NULL REFERENCES comunidade (id) ON DELETE CASCADE,
+    contato_id    uuid NOT NULL UNIQUE
+);
+
+-- Tentativas de código de convite sem comunidade conhecida (POST /convites/usar e criar conta com
+-- código): limite de 10 por hora por conta ou por IP (RN85). Só conta, IP e hora.
+CREATE TABLE IF NOT EXISTS tentativa_codigo (
+    id       bigserial PRIMARY KEY,
+    conta_id uuid REFERENCES conta (id) ON DELETE CASCADE,
+    ip       text,
+    em       timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tentativa_codigo_conta_idx ON tentativa_codigo (conta_id, em);
+CREATE INDEX IF NOT EXISTS tentativa_codigo_ip_idx ON tentativa_codigo (ip, em);
+
+CREATE OR REPLACE FUNCTION espelhar_ligacao() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        DELETE FROM ligacao_convidado WHERE contato_id = OLD.id;
+        RETURN OLD;
+    END IF;
+    IF NEW.conta_ligada_id IS NULL THEN
+        DELETE FROM ligacao_convidado WHERE contato_id = NEW.id;
+    ELSE
+        INSERT INTO ligacao_convidado (contato_id, conta_id, comunidade_id)
+        VALUES (NEW.id, NEW.conta_ligada_id, NEW.comunidade_id)
+        ON CONFLICT (contato_id) DO UPDATE SET conta_id = EXCLUDED.conta_id, comunidade_id = EXCLUDED.comunidade_id;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE OR REPLACE FUNCTION espelhar_convite() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        DELETE FROM convite_indice WHERE contato_id = OLD.contato_id;
+        RETURN OLD;
+    END IF;
+    DELETE FROM convite_indice WHERE contato_id = NEW.contato_id;
+    INSERT INTO convite_indice (codigo, comunidade_id, contato_id) VALUES (NEW.codigo, NEW.comunidade_id, NEW.contato_id);
+    RETURN NEW;
+END $$;
+
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'contato_espelha_ligacao' AND tgrelid = 'contato'::regclass) THEN
+        CREATE TRIGGER contato_espelha_ligacao AFTER INSERT OR UPDATE OF conta_ligada_id, comunidade_id OR DELETE
+            ON contato FOR EACH ROW EXECUTE FUNCTION espelhar_ligacao();
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'convite_espelha_indice' AND tgrelid = 'convite_contato'::regclass) THEN
+        CREATE TRIGGER convite_espelha_indice AFTER INSERT OR UPDATE OR DELETE
+            ON convite_contato FOR EACH ROW EXECUTE FUNCTION espelhar_convite();
+    END IF;
+END $$;
+
 -- Permissões padrão de uma comunidade (gravadas só se a linha faltar). Administrador: tudo, com
 -- exclusivo dono. Membro: os 4 módulos do dono como o antigo perfil Dono (só os próprios dados) e
 -- "Peguei emprestado" com cadastrar e consultar. Com o RLS forçado, a gravação só passa na
@@ -552,7 +653,7 @@ BEGIN
     FOREACH t IN ARRAY ARRAY['objeto', 'objeto_foto', 'contato', 'convite_contato', 'emprestimo', 'renovacao',
                              'aviso_devolucao', 'emprestimo_foto_devolucao', 'data_nao_util',
                              'ponto_facultativo_ajuste', 'ponto_facultativo_data', 'tentativa_convite',
-                             'permissao_papel'] LOOP
+                             'permissao_papel', 'pedido_emprestimo'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = t::regclass AND relrowsecurity AND relforcerowsecurity) THEN
             EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
             EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -564,6 +665,27 @@ BEGIN
                            ' WITH CHECK (comunidade_id = nullif(current_setting(''app.comunidade_id'', true), '''')::uuid)', t);
         END IF;
     END LOOP;
+END $$;
+
+-- Preenche as duas tabelas fora do RLS com o que já existe (ligações e convites de antes dos gatilhos).
+-- Com o RLS forçado, a leitura só passa com a comunidade definida: percorre as comunidades e volta
+-- ao valor anterior. Idempotente (ON CONFLICT DO NOTHING).
+DO $$
+DECLARE
+    c        uuid;
+    anterior text := current_setting('app.comunidade_id', true);
+BEGIN
+    FOR c IN SELECT id FROM comunidade LOOP
+        PERFORM set_config('app.comunidade_id', c::text, true);
+        INSERT INTO ligacao_convidado (contato_id, conta_id, comunidade_id)
+        SELECT id, conta_ligada_id, comunidade_id FROM contato
+        WHERE conta_ligada_id IS NOT NULL AND comunidade_id = c
+        ON CONFLICT DO NOTHING;
+        INSERT INTO convite_indice (codigo, comunidade_id, contato_id)
+        SELECT codigo, comunidade_id, contato_id FROM convite_contato WHERE comunidade_id = c
+        ON CONFLICT DO NOTHING;
+    END LOOP;
+    PERFORM set_config('app.comunidade_id', coalesce(anterior, ''), true);
 END $$;
 
 COMMIT;

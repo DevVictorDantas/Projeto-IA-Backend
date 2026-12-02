@@ -116,7 +116,7 @@ ROTAS_COM_ID = [
     ("get", "/emprestimos/{emprestimo}", {}),
     ("patch", "/emprestimos/{emprestimo}", {"json": {"observacao": "Trocada"}}),
     ("post", "/emprestimos/{emprestimo}/renovacoes", {"json": {"dias_adicionais": 5}}),
-    ("delete", "/emprestimos/{emprestimo}", {}),
+    ("post", "/emprestimos/{emprestimo}/cancelamento", {}),
     ("post", "/emprestimos/{emprestimo}/devolucao", {"json": {"estado_conservacao_retorno": "Bom"}}),
     ("post", "/emprestimos/{emprestimo}/nao-devolucao", {"json": {"motivo": "Sumiu na mudança"}}),
     ("put", "/configuracoes/datas-nao-uteis/{data}", {"json": {"data": "2026-12-25", "nome": "Trocada"}}),

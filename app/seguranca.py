@@ -171,6 +171,7 @@ def exigir_plataforma(conta: ContaAtual) -> dict:
 # -----------------------------------------------------------------------------
 PAPEL_ADMIN = "Administrador"
 PAPEL_MEMBRO = "Membro"
+PAPEL_CONVIDADO = "Convidado"  # quem pegou emprestado: só a área "Peguei emprestado" da comunidade do contato
 CABECALHO_COMUNIDADE = "X-Comunidade"
 SITUACAO_APROVADA = "Aprovada"
 
@@ -181,13 +182,16 @@ class Comunidade:
 
     papel = papel da participação Aprovada; para o administrador da plataforma, sempre
     "Administrador" (permissões do papel Administrador da comunidade), participe ou não, e com
-    qualquer papel. participa = tem participação Aprovada.
+    qualquer papel. participa = tem participação Aprovada. Convidado: conta ligada a um contato da
+    comunidade (ligacao_convidado) sem participação Aprovada; papel "Convidado", participa False.
     """
 
     id: UUID
     nome: str
     papel: str
     participa: bool
+    pessoal: bool = False  # uso pessoal (comunidade de uma conta só)
+    convidado: bool = False  # acesso só de convidado (papel "Convidado", sem participação Aprovada)
 
 
 def comunidade_atual(
@@ -203,6 +207,11 @@ def comunidade_atual(
     ativa para o administrador da plataforma. Qualquer outro caso (sem cabeçalho, texto que não é
     uuid, comunidade inexistente, desativada, participação Pendente ou Suspensa, sem participação)
     dá o mesmo 403, que não revela se a comunidade existe.
+
+    Também aceita o convidado (ligado a um contato da comunidade, sem participação Aprovada): só
+    exigir_permissao o deixa passar (e só no "Peguei emprestado"); as demais rotas usam
+    ComunidadeAtual, que recusa o convidado. A plataforma não entra no uso pessoal de outra conta
+    por ser da plataforma (só como participante ou convidado, como qualquer um).
     """
     proibido = HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
     try:
@@ -211,29 +220,42 @@ def comunidade_atual(
         raise proibido from None
     with conexao.cursor() as cur:
         cur.execute(
-            "SELECT c.id, c.nome, p.papel::text AS papel, p.situacao::text AS situacao"
+            "SELECT c.id, c.nome, c.pessoal, c.dono_pessoal_id, p.papel::text AS papel, p.situacao::text AS situacao,"
+            " EXISTS (SELECT 1 FROM ligacao_convidado l WHERE l.conta_id = %s AND l.comunidade_id = c.id) AS ligada"
             " FROM comunidade c"
             " LEFT JOIN participacao p ON p.comunidade_id = c.id AND p.conta_id = %s"
             " WHERE c.id = %s AND c.ativa",
-            (conta["id"], comunidade_id),
+            (conta["id"], conta["id"], comunidade_id),
         )
         linha = cur.fetchone()
     if linha is None:
         raise proibido
     participa = linha["situacao"] == SITUACAO_APROVADA
-    if conta["administrador_plataforma"]:
-        # A plataforma é Administrador em qualquer comunidade, mesmo onde participa como Membro.
+    pessoal = linha["pessoal"]
+    convidado = False
+    if conta["administrador_plataforma"] and (not pessoal or linha["dono_pessoal_id"] == conta["id"]):
+        # A plataforma é Administrador em qualquer comunidade, mesmo onde participa como Membro
+        # (menos no uso pessoal de outra conta).
         papel = PAPEL_ADMIN
     elif participa:
         papel = linha["papel"]
+    elif linha["ligada"]:
+        papel, convidado = PAPEL_CONVIDADO, True
     else:
         raise proibido
-    comunidade = Comunidade(linha["id"], linha["nome"], papel, participa=participa)
+    comunidade = Comunidade(linha["id"], linha["nome"], papel, participa=participa, pessoal=pessoal, convidado=convidado)
     definir_comunidade(conexao, comunidade.id)
     return comunidade
 
 
-ComunidadeAtual = Annotated[Comunidade, Depends(comunidade_atual)]
+def comunidade_de_membro(comunidade: Annotated[Comunidade, Depends(comunidade_atual)]) -> Comunidade:
+    """Como comunidade_atual, mas o convidado recebe 403 (vitrine, pedidos, participações, permissões)."""
+    if comunidade.convidado:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
+    return comunidade
+
+
+ComunidadeAtual = Annotated[Comunidade, Depends(comunidade_de_membro)]
 
 
 def exigir_admin_comunidade(conta: ContaAtual, comunidade: ComunidadeAtual) -> Comunidade:
@@ -254,6 +276,7 @@ OPERACOES = ("cadastrar", "consultar", "editar", "excluir")
 # LACUNA: a espec não define mensagem para conta inexistente.
 MSG_CONTA_NAO_ENCONTRADA = "Conta não encontrada"
 MSG_ESCOLHA_CONTA = "Escolha a conta em que vai trabalhar"
+PERMISSOES_DO_CONVIDADO = ("consultar", "cadastrar")  # no módulo peguei_emprestado (ver, usar código, informar devolução)
 
 
 @dataclass(frozen=True)
@@ -269,6 +292,8 @@ class Acesso:
     @property
     def admin(self) -> bool:
         """Administrador da comunidade ou da plataforma (substitui o antigo perfil Administrador)."""
+        if self.comunidade.convidado:
+            return False
         return self.comunidade.papel == PAPEL_ADMIN or bool(self.conta["administrador_plataforma"])
 
     @property
@@ -280,7 +305,7 @@ class Acesso:
         """
         if self.conta_escolhida is not None:
             return self.conta_escolhida
-        if not self.comunidade.participa:
+        if not self.comunidade.participa and not self.comunidade.convidado:
             from app.servicos import ErroRegra  # servicos importa seguranca; aqui, só na hora
 
             raise ErroRegra(MSG_ESCOLHA_CONTA)
@@ -361,12 +386,17 @@ def exigir_permissao(modulo: str, operacao: str):
 
     def verificar(
         conta: ContaAtual,
-        comunidade: ComunidadeAtual,
+        comunidade: Annotated[Comunidade, Depends(comunidade_atual)],
         conexao: Annotated[Conexao, Depends(get_conexao)],
         conta_escolhida: Annotated[
             UUID | None, Query(alias="conta", description="Conta em que trabalhar (padrão: a própria)")
         ] = None,
     ) -> Acesso:
+        if comunidade.convidado:
+            # Convidado: só "Peguei emprestado" (consultar e cadastrar), sempre na própria conta.
+            if modulo != "peguei_emprestado" or operacao not in PERMISSOES_DO_CONVIDADO or conta_escolhida is not None:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)
+            return Acesso(conta, comunidade, modulo, False, None)
         permissoes = ler_permissoes(conexao, comunidade.id, comunidade.papel, modulo)
         if permissoes is None or not permissoes[operacao]:
             raise HTTPException(status.HTTP_403_FORBIDDEN, MSG_SEM_PERMISSAO)

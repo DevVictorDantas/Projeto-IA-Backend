@@ -68,7 +68,7 @@ def test_nao_mostra_dados_do_dono_alem_do_necessario(cenario, ana):
     lista, detalhe = ana.get(URL).json(), ana.get(f"{URL}/{cenario['livro']}").json()
     itens = lista["em_aberto"]["itens"] + lista["historico"]["itens"] + [detalhe]
     for item in itens:
-        for chave in ("conta_id", "contato_id", "contato", "acoes", "confirmacao_exclusao", "objeto_id"):
+        for chave in ("conta_id", "contato_id", "contato", "acoes", "confirmacao_exclusao", "confirmacao_cancelamento", "objeto_id"):
             assert chave not in item, chave
     texto = str(lista) + str(detalhe)
     for proibido in ("Ana Souza", "98765", "Sempre atrasa"):  # nome, telefone e observação do contato

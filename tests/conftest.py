@@ -65,6 +65,7 @@ def banco(_banco_sessao, monkeypatch):
     with conexao, conexao.cursor() as cur:
         cur.execute("DELETE FROM conta")
         cur.execute("DELETE FROM comunidade")
+        cur.execute("DELETE FROM tentativa_codigo")  # tentativas por IP (sem conta) não saem em cascata
     yield conexao
     conexao.close()
 

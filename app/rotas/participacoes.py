@@ -50,13 +50,13 @@ def buscar_comunidades(
     q: Annotated[str, Query(max_length=100, description="Parte do nome (a partir de 3 letras)")] = "",
 ) -> list[dict]:
     """Só id e nome das comunidades ativas cujo nome contém o texto, sem diferenciar maiúsculas,
-    por nome, no máximo 10. Menos de 3 letras (depois do trim): lista vazia."""
+    por nome, no máximo 10 (o uso pessoal nunca aparece). Menos de 3 letras (depois do trim): lista vazia."""
     texto = q.strip()
     if len(texto) < BUSCA_MINIMO:
         return []
     with conexao.cursor() as cur:
         cur.execute(
-            "SELECT id, nome FROM comunidade WHERE ativa AND nome ILIKE %s ORDER BY lower(nome), nome LIMIT %s",
+            "SELECT id, nome FROM comunidade WHERE ativa AND NOT pessoal AND nome ILIKE %s ORDER BY lower(nome), nome LIMIT %s",
             (padrao_like(texto), BUSCA_MAXIMO),
         )
         return cur.fetchall()

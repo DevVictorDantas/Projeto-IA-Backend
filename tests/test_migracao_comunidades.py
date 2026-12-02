@@ -17,7 +17,7 @@ LEGADO = Path(__file__).resolve().parent / "legado"
 TABELAS_DE_DADOS = (
     "objeto", "objeto_foto", "contato", "convite_contato", "emprestimo", "renovacao", "aviso_devolucao",
     "emprestimo_foto_devolucao", "data_nao_util", "ponto_facultativo_ajuste", "ponto_facultativo_data",
-    "tentativa_convite", "permissao_papel",
+    "tentativa_convite", "permissao_papel", "pedido_emprestimo",
 )
 
 
@@ -363,3 +363,88 @@ def test_composicao_por_comunidade_e_admin_inicial(banco_vazio, monkeypatch):
 def _inicial(cur):
     cur.execute("SELECT id FROM comunidade WHERE nome = 'Comunidade inicial'")
     return cur.fetchone()["id"]
+
+
+# --- uso pessoal e convidado: tabelas espelho (ligacao_convidado, convite_indice) ------------------------
+
+
+def _espelhos():
+    con = db.conectar()
+    with con, con.cursor() as cur:
+        cur.execute("SELECT contato_id, conta_id, comunidade_id FROM ligacao_convidado")
+        ligacoes = [dict(l) for l in cur.fetchall()]
+        cur.execute("SELECT codigo, comunidade_id, contato_id FROM convite_indice")
+        convites = [dict(l) for l in cur.fetchall()]
+        cur.execute("SELECT id, pessoal, dono_pessoal_id FROM comunidade")
+        comunidades = [dict(l) for l in cur.fetchall()]
+    con.close()
+    return ligacoes, convites, comunidades
+
+
+def test_migracao_preenche_ligacoes_e_indice_de_convites(banco_vazio):
+    """Banco antigo com contato ligado e convite pendente: depois da migração (RLS forçado), as duas
+    tabelas fora do RLS já trazem a ligação e o código; rodar de novo não duplica nem muda nada."""
+    from db.criar_banco import criar_tabelas_que_faltam
+
+    _aplicar_legado()
+    ids = _popular_legado()
+    criar_tabelas_que_faltam()
+    ligacoes, convites, comunidades = _espelhos()
+    inicial = comunidades[0]["id"]
+    assert ligacoes == [{"contato_id": ids["contato"], "conta_id": ids["amigo"], "comunidade_id": inicial}]
+    assert convites == [{"codigo": "ABCDEFGH", "comunidade_id": inicial, "contato_id": ids["contato"]}]
+    assert [(c["pessoal"], c["dono_pessoal_id"]) for c in comunidades] == [(False, None)]
+    criar_tabelas_que_faltam()
+    assert _espelhos() == (ligacoes, convites, comunidades)
+
+
+def test_banco_ja_migrado_com_dados_ganha_as_tabelas_novas(banco_vazio):
+    """Banco no formato anterior a esta mudança (comunidades e RLS forçado, mas sem as tabelas e
+    colunas novas): a subida cria tudo e preenche a partir dos contatos e convites existentes, de
+    mais de uma comunidade."""
+    from db.criar_banco import criar_tabelas_que_faltam
+
+    _aplicar_legado()
+    ids = _popular_legado()
+    criar_tabelas_que_faltam()
+    con = db.conectar()
+    with con, con.cursor() as cur:  # uma segunda comunidade com contato ligado e convite
+        cur.execute("INSERT INTO comunidade (nome) VALUES ('Segunda') RETURNING id")
+        segunda = cur.fetchone()["id"]
+        cur.execute("SELECT set_config('app.comunidade_id', %s, true)", (str(segunda),))
+        cur.execute("INSERT INTO contato (conta_id, nome, conta_ligada_id) VALUES (%s, 'Outro', %s) RETURNING id",
+                    (ids["victor"], ids["admin"]))
+        outro = cur.fetchone()["id"]
+        cur.execute("INSERT INTO contato (conta_id, nome) VALUES (%s, 'Sem ligação') RETURNING id", (ids["victor"],))
+        sem = cur.fetchone()["id"]
+        cur.execute("INSERT INTO convite_contato (contato_id, codigo, expira_em) VALUES (%s, 'QRSTUVWX', '2026-12-08')", (sem,))
+        # volta ao formato anterior: sem as tabelas, gatilhos e colunas novos
+        cur.execute("DROP TRIGGER contato_espelha_ligacao ON contato")
+        cur.execute("DROP TRIGGER convite_espelha_indice ON convite_contato")
+        cur.execute("DROP TABLE ligacao_convidado, convite_indice, tentativa_codigo")
+        cur.execute("DROP INDEX comunidade_pessoal_unica")
+        cur.execute("ALTER TABLE comunidade DROP COLUMN dono_pessoal_id, DROP COLUMN pessoal")
+    con.close()
+    criar_tabelas_que_faltam()
+    ligacoes, convites, comunidades = _espelhos()
+    assert {(l["contato_id"], l["conta_id"], l["comunidade_id"]) for l in ligacoes} == {
+        (ids["contato"], ids["amigo"], next(c["id"] for c in comunidades if c["id"] != segunda)),
+        (outro, ids["admin"], segunda),
+    }
+    assert {(c["codigo"], c["comunidade_id"], c["contato_id"]) for c in convites} == {
+        ("ABCDEFGH", next(c["id"] for c in comunidades if c["id"] != segunda), ids["contato"]),
+        ("QRSTUVWX", segunda, sem),
+    }
+    assert all(c["pessoal"] is False for c in comunidades)
+    criar_tabelas_que_faltam()  # idempotente
+    assert len(_espelhos()[0]) == 2 and len(_espelhos()[1]) == 2
+    con = db.conectar()  # e os gatilhos voltaram: desfazer a ligação limpa o espelho
+    with con, con.cursor() as cur:
+        cur.execute("SELECT set_config('app.comunidade_id', %s, true)", (str(segunda),))
+        cur.execute("UPDATE contato SET conta_ligada_id = NULL WHERE id = %s", (outro,))
+        cur.execute("DELETE FROM contato WHERE id = %s", (sem,))
+        cur.execute("SELECT count(*) AS n FROM ligacao_convidado WHERE comunidade_id = %s", (segunda,))
+        assert cur.fetchone()["n"] == 0
+        cur.execute("SELECT count(*) AS n FROM convite_indice WHERE comunidade_id = %s", (segunda,))
+        assert cur.fetchone()["n"] == 0
+    con.close()

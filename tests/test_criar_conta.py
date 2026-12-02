@@ -81,7 +81,7 @@ def test_criar_conta_sem_comunidade(criar, inativa, escolha):
 
 
 @pytest.mark.parametrize(
-    "campo", [{"tipo": "dono"}, {"tipo": "peguei_emprestado"}, {"codigo_convite": "ABCD-EFGH"}, {"perfil": "Administrador"}]
+    "campo", [{"tipo": "dono"}, {"tipo": "peguei_emprestado"}, {"perfil": "Administrador"}]
 )
 def test_criar_conta_campos_antigos_422(criar, campo):
     resposta = criar(**campo)

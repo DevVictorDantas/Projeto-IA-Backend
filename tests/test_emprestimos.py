@@ -1,4 +1,4 @@
-"""Aceite: HU08–HU13, HU15 e HU17 (empréstimos, renovação, devolução, painel e exclusão)."""
+"""Aceite: HU08–HU13, HU15 e HU17 (empréstimos, renovação, devolução, painel e cancelamento)."""
 
 import pytest
 
@@ -307,44 +307,51 @@ def test_vencimento_as_23_59(dono, base, hoje):
     assert len(dono.get("/painel").json()["atrasados"]["itens"]) == 1  # RN24
 
 
-# --- HU17 — Excluir empréstimo -----------------------------------------------------------------
+# --- HU17 — Cancelar empréstimo (mais casos em test_cancelamento.py) ---------------------------
 
 
-def test_excluir_emprestimo_em_aberto(dono, base):
+def test_cancelar_emprestimo_em_aberto(dono, base):
     e = novo(dono, base["dom"], base["bruno"]).json()
-    assert e["confirmacao_exclusao"] == (
-        "Excluir o empréstimo de Dom Casmurro para Bruno Lima? Ele sai do histórico e não pode ser recuperado."
+    assert e["confirmacao_cancelamento"] == (
+        "Cancelar o empréstimo de Dom Casmurro para Bruno Lima? Ele continua no histórico do objeto, marcado como"
+        " cancelado, e deixa de contar para o status do objeto, os prazos e o painel."
     )
-    assert dono.delete(f"/emprestimos/{e['id']}").status_code == 204
-    assert dono.get(f"/objetos/{base['dom']}/historico").json()["itens"] == []
+    cancelado = dono.post(f"/emprestimos/{e['id']}/cancelamento")
+    assert cancelado.status_code == 200 and cancelado.json()["situacao"] == "Cancelado"
+    assert [i["situacao"] for i in dono.get(f"/objetos/{base['dom']}/historico").json()["itens"]] == ["Cancelado"]
     assert dono.get(f"/objetos/{base['dom']}").json()["status"] == "Disponível"
     assert novo(dono, base["dom"], base["ana"]).status_code == 201
 
 
-def test_excluir_devolucao_por_engano_e_registrar_de_novo(dono, base):
+def test_cancelar_devolucao_por_engano_e_registrar_de_novo(dono, base):
     e = novo(dono, base["dom"], base["ana"]).json()["id"]
     dono.post(f"/emprestimos/{e}/devolucao", json={"estado_conservacao_retorno": "Regular"})
-    dono.delete(f"/emprestimos/{e}")
+    dono.post(f"/emprestimos/{e}/cancelamento")
     corpo = novo(dono, base["dom"], base["ana"], data="2026-11-02").json()
     assert (corpo["situacao"], corpo["data_limite"]) == ("Ativo", "2026-11-17")
     assert dono.get(f"/objetos/{base['dom']}").json()["estado_conservacao"] == "Regular"  # RN62
 
 
-def test_excluir_libera_o_contato(dono, base, hoje):
+def test_cancelar_libera_o_contato(dono, base, hoje):
     e = novo(dono, base["fifa"], base["bruno"], prazo=5).json()["id"]
     hoje("2026-11-12")
     assert novo(dono, base["dom"], base["bruno"]).status_code == 422
-    dono.delete(f"/emprestimos/{e}")
+    dono.post(f"/emprestimos/{e}/cancelamento")
     assert novo(dono, base["dom"], base["bruno"]).status_code == 201  # RN61
 
 
-def test_excluir_remove_renovacoes(dono, base, banco):
+def test_cancelar_mantem_renovacoes(dono, base, banco):
     e = novo(dono, base["dom"], base["ana"]).json()["id"]
     dono.post(f"/emprestimos/{e}/renovacoes", json={"dias_adicionais": 5})
-    dono.delete(f"/emprestimos/{e}")
+    dono.post(f"/emprestimos/{e}/cancelamento")
     with na_comunidade(banco, dono.comunidade_id) as cur:
         cur.execute("SELECT count(*) AS n FROM renovacao")
-        assert cur.fetchone()["n"] == 0  # RN60
+        assert cur.fetchone()["n"] == 1  # nada é apagado
+
+
+def test_delete_de_emprestimo_nao_existe_mais(dono, base):
+    e = novo(dono, base["dom"], base["ana"]).json()["id"]
+    assert dono.delete(f"/emprestimos/{e}").status_code == 405
 
 
 # --- Cenários apontados na verificação do MVP ---------------------------------------------------
@@ -411,7 +418,7 @@ def test_retroativo_com_datas_da_espec(dono, base):
     assert (corpo["situacao"], corpo["texto_prazo"]) == ("Atrasado", "Atrasado há 13 dias")  # HU08
 
 
-def test_excluir_a_devolucao_mais_recente_volta_a_anterior(dono, base, hoje):
+def test_cancelar_a_devolucao_mais_recente_volta_a_anterior(dono, base, hoje):
     hoje("2026-09-20")
     e1 = novo(dono, base["dom"], base["bruno"], data="2026-09-01", prazo=7).json()["id"]
     dono.post(f"/emprestimos/{e1}/devolucao", json={"data_devolucao": "2026-09-10", "estado_conservacao_retorno": "Bom"})
@@ -419,7 +426,7 @@ def test_excluir_a_devolucao_mais_recente_volta_a_anterior(dono, base, hoje):
     dono.post(f"/emprestimos/{e2}/devolucao", json={"data_devolucao": "2026-09-20", "estado_conservacao_retorno": "Bom"})
     assert erro(novo(dono, base["dom"], base["ana"], data="2026-09-12")) == (
         "Este objeto só voltou em 20/09/2026. A data do empréstimo não pode ser anterior")
-    dono.delete(f"/emprestimos/{e2}")
+    dono.post(f"/emprestimos/{e2}/cancelamento")
     assert erro(novo(dono, base["dom"], base["ana"], data="2026-09-05")) == (
         "Este objeto só voltou em 10/09/2026. A data do empréstimo não pode ser anterior")  # RN61: usa a anterior
     assert novo(dono, base["dom"], base["ana"], data="2026-09-12").status_code == 201

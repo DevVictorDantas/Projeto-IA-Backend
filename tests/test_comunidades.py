@@ -95,7 +95,7 @@ def test_criar_comunidade(cenario, banco):
     resposta = cliente.post("/comunidades", json={"nome": "  Residencial Aurora  "}, headers=ti)
     assert resposta.status_code == 201
     corpo = resposta.json()
-    assert set(corpo) == {"id", "nome", "ativa"}
+    assert set(corpo) == {"id", "nome", "ativa", "pessoal"}
     assert (corpo["nome"], corpo["ativa"]) == ("Residencial Aurora", True)
 
     # já existe (outra caixa)
@@ -145,8 +145,8 @@ def test_lista_de_comunidades(cenario, banco):
     participar(banco, suspenso, cenario["a"], situacao="Suspensa")
     lista = cliente.get("/comunidades", headers=cenario["ti"]).json()
     assert lista == [
-        {"id": str(cenario["a"]["id"]), "nome": "Comunidade A", "ativa": True, "membros": 3, "pendentes": 1},  # admin, membro e o suspenso
-        {"id": str(cenario["b"]["id"]), "nome": "Comunidade B", "ativa": True, "membros": 1, "pendentes": 0},
+        {"id": str(cenario["a"]["id"]), "nome": "Comunidade A", "ativa": True, "pessoal": False, "membros": 3, "pendentes": 1},  # admin, membro e o suspenso
+        {"id": str(cenario["b"]["id"]), "nome": "Comunidade B", "ativa": True, "pessoal": False, "membros": 1, "pendentes": 0},
     ]
 
 
@@ -154,7 +154,7 @@ def test_renomear_comunidade(cenario):
     ti, a = cenario["ti"], cenario["a"]
     resposta = cliente.patch(f"/comunidades/{a['id']}", json={"nome": "Condomínio Aurora"}, headers=ti)
     assert resposta.status_code == 200
-    assert resposta.json() == {"id": str(a["id"]), "nome": "Condomínio Aurora", "ativa": True}
+    assert resposta.json() == {"id": str(a["id"]), "nome": "Condomínio Aurora", "ativa": True, "pessoal": False}
     # mesmo nome com outra caixa na própria comunidade: pode
     assert cliente.patch(f"/comunidades/{a['id']}", json={"nome": "CONDOMÍNIO AURORA"}, headers=ti).status_code == 200
     repetido = cliente.patch(f"/comunidades/{a['id']}", json={"nome": "comunidade b"}, headers=ti)
@@ -171,7 +171,7 @@ def test_desativar_comunidade(cenario):
     assert cliente.get("/painel", headers=sessao_membro).status_code == 200
 
     resposta = cliente.patch(f"/comunidades/{a['id']}", json={"ativa": False}, headers=ti)
-    assert resposta.json() == {"id": str(a["id"]), "nome": "Comunidade A", "ativa": False}
+    assert resposta.json() == {"id": str(a["id"]), "nome": "Comunidade A", "ativa": False, "pessoal": False}
 
     # membros dela recebem 403 com o X-Comunidade dela
     for headers in (sessao_membro, sessao("admin_a", a)):

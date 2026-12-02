@@ -60,6 +60,14 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
 END $$;
 
+-- Pedidos "Quero pegar" (vitrine da comunidade).
+DO $$ BEGIN
+    CREATE TYPE situacao_pedido AS ENUM (
+    'Pendente', 'Aprovado', 'Recusado', 'Cancelado'
+);
+EXCEPTION WHEN duplicate_object THEN NULL;  -- já existe
+END $$;
+
 -- Valores acrescentados depois (bancos criados antes recebem aqui, uma vez só):
 ALTER TYPE categoria_objeto ADD VALUE IF NOT EXISTS 'Ferramentas' BEFORE 'Outros';      -- RN07
 ALTER TYPE perfil_conta ADD VALUE IF NOT EXISTS 'Contato';                              -- quem pegou emprestado

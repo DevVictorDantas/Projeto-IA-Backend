@@ -63,6 +63,27 @@ def _tentativas_recentes(cur, conta_id: UUID | None, ip: str | None, agora: date
     return cur.fetchone()["n"]
 
 
+def _tentativas_sem_comunidade(cur, conta_id: UUID | None, ip: str | None, agora: datetime) -> int:
+    """Tentativas gravadas em tentativa_codigo (tabela fora do RLS, para quando a comunidade não é conhecida)."""
+    desde = agora - JANELA_TENTATIVAS
+    cur.execute("DELETE FROM tentativa_codigo WHERE em < %s", (desde,))
+    if conta_id is not None:
+        cur.execute("SELECT count(*) AS n FROM tentativa_codigo WHERE conta_id = %s AND em >= %s", (conta_id, desde))
+    else:
+        cur.execute("SELECT count(*) AS n FROM tentativa_codigo WHERE ip = %s AND em >= %s", (ip, desde))
+    return cur.fetchone()["n"]
+
+
+def _registrar_tentativa_sem_comunidade(conta_id: UUID | None, ip: str | None, agora: datetime) -> None:
+    """Como _registrar_tentativa, em conexão à parte, mas sem comunidade (tentativa_codigo)."""
+    conexao = db.conectar()
+    try:
+        with conexao, conexao.cursor() as cur:
+            cur.execute("INSERT INTO tentativa_codigo (conta_id, ip, em) VALUES (%s, %s, %s)", (conta_id, ip, agora))
+    finally:
+        conexao.close()
+
+
 def _registrar_tentativa(conta_id: UUID | None, ip: str | None, agora: datetime, comunidade_id: UUID) -> None:
     """Grava numa conexão à parte: o pedido com código errado é desfeito, a tentativa não.
 
@@ -85,29 +106,51 @@ def conferir_codigo(
     ip: str | None = None,
     comunidade_id: UUID | None = None,
 ) -> dict:
-    """Confere o código (sem usá-lo). Devolve {contato_id, dono_id, dono_username} ou lança ErroRegra.
+    """Confere o código (sem usá-lo). Devolve {contato_id, comunidade_id, dono_id, dono_username} ou
+    lança ErroRegra.
 
-    Só vale o código de um contato da comunidade do pedido (RN107): o de outra comunidade é
-    "inválido ou expirado" (o RLS já o esconde; o filtro por comunidade_id fica também aqui).
+    Com comunidade_id (área "Peguei emprestado", X-Comunidade), só vale o código de um contato dessa
+    comunidade (RN107): o de outra é "inválido ou expirado" (o RLS já o esconde; o filtro por
+    comunidade_id fica também aqui). Sem comunidade_id (POST /convites/usar e criar conta com
+    código), a comunidade vem do índice convite_indice (fora do RLS, só código e comunidade) e a
+    conexão passa a trabalhar nela (definir_comunidade) antes de ler o contato.
     Código errado conta tentativa; com 10 erros na última hora, recusa com 429 até a hora passar.
-    Sem comunidade_id (chamada antiga do criar conta, que deixa de pedir código), a tentativa não
-    é gravada: tentativa_convite é uma tabela da comunidade.
+    As tentativas sem comunidade conhecida vão para tentativa_codigo, e todas as consultas somam
+    essa tabela.
     """
     normal = normalizar_codigo(codigo)
     if not normal:
         raise ErroRegra(MSG_INFORME_CODIGO)
-    if _tentativas_recentes(cur, conta_id, ip, agora) >= LIMITE_TENTATIVAS:
+    feitas = _tentativas_sem_comunidade(cur, conta_id, ip, agora)
+    if comunidade_id is not None:
+        feitas += _tentativas_recentes(cur, conta_id, ip, agora)
+    if feitas >= LIMITE_TENTATIVAS:
         raise ErroRegra(MSG_MUITAS_TENTATIVAS, status.HTTP_429_TOO_MANY_REQUESTS)
+    sem_comunidade = comunidade_id is None
+    if sem_comunidade:
+        cur.execute(
+            "SELECT i.comunidade_id FROM convite_indice i JOIN comunidade c ON c.id = i.comunidade_id"
+            " WHERE i.codigo = %s AND c.ativa",
+            (normal,),
+        )
+        indice = cur.fetchone()
+        if indice is None:
+            _registrar_tentativa_sem_comunidade(conta_id, ip, agora)
+            raise ErroRegra(MSG_CODIGO_INVALIDO)
+        comunidade_id = indice["comunidade_id"]
+        db.definir_comunidade(cur.connection, comunidade_id)
     cur.execute(
-        "SELECT cv.contato_id, c.conta_id AS dono_id, d.username AS dono_username"
+        "SELECT cv.contato_id, c.comunidade_id, c.conta_id AS dono_id, d.username AS dono_username"
         " FROM convite_contato cv JOIN contato c ON c.id = cv.contato_id JOIN conta d ON d.id = c.conta_id"
         " WHERE cv.codigo = %s AND cv.expira_em > %s AND c.conta_ligada_id IS NULL"
-        " AND c.comunidade_id = coalesce(%s, c.comunidade_id)",
+        " AND c.comunidade_id = %s",
         (normal, agora, comunidade_id),
     )
     achado = cur.fetchone()
     if achado is None:
-        if comunidade_id is not None:
+        if sem_comunidade:
+            _registrar_tentativa_sem_comunidade(conta_id, ip, agora)
+        else:
             _registrar_tentativa(conta_id, ip, agora, comunidade_id)
         raise ErroRegra(MSG_CODIGO_INVALIDO)
     return achado
@@ -179,9 +222,9 @@ CAMPOS = (
 def _linhas(cur, conta_id: UUID, comunidade_id: UUID, emprestimo_id: UUID | None = None) -> list[dict]:
     """Empréstimos dos contatos ligados à conta (todos os donos) na comunidade do pedido, com o dono
     de cada um."""
-    filtro, params = "c.conta_ligada_id = %s AND e.comunidade_id = %s", (conta_id, comunidade_id)
+    filtro, params = "c.conta_ligada_id = %s AND e.comunidade_id = %s AND e.cancelado_em IS NULL", (conta_id, comunidade_id)
     if emprestimo_id is not None:
-        filtro = "c.conta_ligada_id = %s AND e.comunidade_id = %s AND e.id = %s"
+        filtro = "c.conta_ligada_id = %s AND e.comunidade_id = %s AND e.cancelado_em IS NULL AND e.id = %s"
         params = (conta_id, comunidade_id, emprestimo_id)
     cur.execute(consulta(SQL_EMPRESTIMOS, filtro, " ORDER BY e.data_limite, e.criado_em"), params)
     linhas = cur.fetchall()

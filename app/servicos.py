@@ -11,6 +11,7 @@ from psycopg2.extensions import connection as Conexao
 
 from app.nucleo.datas import (
     DatasEmprestimo,
+    FUSO_BRASILIA,
     PontosFacultativos,
     Situacao,
     dias,
@@ -132,6 +133,28 @@ def gravar_participacao(conexao: Conexao, conta_id: UUID, comunidade_id: UUID, p
         return cur.fetchone()
 
 
+NOME_USO_PESSOAL = "Uso pessoal"  # nome exibido; o gravado é "Uso pessoal de <username>"
+
+
+def criar_uso_pessoal(conexao: Conexao, conta_id: UUID, username: str) -> dict:
+    """Garante o uso pessoal da conta: uma comunidade `pessoal`, com as permissões padrão e a conta
+    como única participante, Aprovada e Administradora. Devolve {id, criada}; se já existe, não
+    muda nada (idempotente; o índice único parcial é a garantia com dois pedidos ao mesmo tempo)."""
+    with conexao.cursor() as cur:
+        cur.execute(
+            "INSERT INTO comunidade (nome, pessoal, dono_pessoal_id) VALUES (%s, true, %s)"
+            " ON CONFLICT (dono_pessoal_id) WHERE pessoal DO NOTHING RETURNING id",
+            (f"{NOME_USO_PESSOAL} de {username}", conta_id),
+        )
+        nova = cur.fetchone()
+        if nova is None:
+            cur.execute("SELECT id FROM comunidade WHERE pessoal AND dono_pessoal_id = %s", (conta_id,))
+            return {"id": cur.fetchone()["id"], "criada": False}
+        cur.execute("SELECT criar_permissoes_padrao(%s)", (nova["id"],))
+    gravar_participacao(conexao, conta_id, nova["id"], "Administrador", "Aprovada")
+    return {"id": nova["id"], "criada": True}
+
+
 # ---------- empréstimo ----------
 
 
@@ -144,11 +167,16 @@ def datas_de(linha: dict) -> DatasEmprestimo:
         data_devolucao=linha.get("data_devolucao"),
         data_prevista_devolucao=linha.get("data_prevista_devolucao"),
         dias_atraso_devolucao=linha.get("dias_atraso_devolucao"),
+        cancelado=linha.get("cancelado_em") is not None,
     )
 
 
-def texto_prazo_lista(emp: DatasEmprestimo, hoje: date, conf: PontosFacultativos) -> str:
+def texto_prazo_lista(
+    emp: DatasEmprestimo, hoje: date, conf: PontosFacultativos, cancelado_em: datetime | None = None
+) -> str:
     """Coluna "Data limite" da lista de empréstimos (RN23, RN28), como no protótipo."""
+    if emp.cancelado:
+        return f"{fmt(emp.data_limite)} — cancelado em {fmt(cancelado_em.astimezone(FUSO_BRASILIA).date())}"
     if emp.encerramento is None:
         return f"{fmt(emp.data_limite)} — {texto_prazo(emp, hoje, conf)}"
     if emp.encerramento is Situacao.DEVOLVIDO:
@@ -192,10 +220,10 @@ SQL_OBJETOS_COM_STATUS = """
            ult.encerramento AS ultimo_encerramento, fo.atualizada_em AS foto_atualizada_em
     FROM objeto o
     LEFT JOIN objeto_foto fo ON fo.objeto_id = o.id
-    LEFT JOIN emprestimo ab ON ab.objeto_id = o.id AND ab.encerramento IS NULL
+    LEFT JOIN emprestimo ab ON ab.objeto_id = o.id AND ab.encerramento IS NULL AND ab.cancelado_em IS NULL
     LEFT JOIN contato ct ON ct.id = ab.contato_id
     LEFT JOIN LATERAL (
-        SELECT e.encerramento FROM emprestimo e WHERE e.objeto_id = o.id
+        SELECT e.encerramento FROM emprestimo e WHERE e.objeto_id = o.id AND e.cancelado_em IS NULL
         ORDER BY e.data_emprestimo DESC, e.criado_em DESC LIMIT 1
     ) ult ON true
     WHERE {filtro}
@@ -230,3 +258,17 @@ def objeto_com_status(linha: dict, hoje: date, conf: PontosFacultativos) -> dict
         "emprestimo_aberto_id": linha["emprestimo_aberto_id"],
         "foto_atualizada_em": linha["foto_atualizada_em"],  # RN79: versão da foto; None = sem foto
     }
+
+
+# ---------- filtro por situação do objeto (vitrine da comunidade e /objetos) ----------
+
+SITUACOES_OBJETO = ("Disponível", "Emprestado", "Extraviado")
+MSG_SITUACAO_OBJETO_INVALIDA = "Situação inválida: use Disponível, Emprestado ou Extraviado"
+
+
+def situacoes_de_objeto(valores: list[str] | None) -> set[str] | None:
+    """Valida o filtro `situacao` repetível. Vazio ou ausente = sem filtro (None); inválido = 422."""
+    marcadas = {v for v in (valores or []) if v != ""}
+    if any(v not in SITUACOES_OBJETO for v in marcadas):
+        raise ErroRegra(MSG_SITUACAO_OBJETO_INVALIDA)
+    return None if not marcadas or len(marcadas) == len(SITUACOES_OBJETO) else marcadas  # os três = sem filtro

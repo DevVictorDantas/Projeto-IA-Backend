@@ -38,6 +38,7 @@ class Situacao(StrEnum):
     ATRASADO = "Atrasado"
     DEVOLVIDO = "Devolvido"
     NAO_DEVOLVIDO = "Não devolvido"
+    CANCELADO = "Cancelado"  # gravado em cancelado_em; vale antes de qualquer outra situação
 
 
 class SituacaoFiltro(StrEnum):
@@ -46,6 +47,7 @@ class SituacaoFiltro(StrEnum):
     VIGENTE = "Vigente"
     ATRASADO = "Atrasado"
     ENCERRADO = "Encerrado"
+    CANCELADO = "Cancelado"
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,7 @@ class DatasEmprestimo:
     data_devolucao: date | None = None
     data_prevista_devolucao: date | None = None
     dias_atraso_devolucao: int | None = None
+    cancelado: bool = False  # cancelado_em preenchido: deixa de contar para tudo
 
 
 # ---------- utilidades ----------
@@ -164,6 +167,8 @@ def situacao(emp: DatasEmprestimo, hoje: date, conf: PontosFacultativos) -> Situ
 
     Como "hoje" já é a data de Brasília (RN22), basta comparar datas.
     """
+    if emp.cancelado:
+        return Situacao.CANCELADO
     if emp.encerramento is not None:
         return emp.encerramento
     return Situacao.ATRASADO if hoje > vencimento_efetivo(emp.data_limite, conf) else Situacao.ATIVO
@@ -174,6 +179,8 @@ def situacao_filtro(sit: Situacao) -> SituacaoFiltro:  # RN42
         return SituacaoFiltro.VIGENTE
     if sit is Situacao.ATRASADO:
         return SituacaoFiltro.ATRASADO
+    if sit is Situacao.CANCELADO:
+        return SituacaoFiltro.CANCELADO
     return SituacaoFiltro.ENCERRADO
 
 
@@ -223,7 +230,10 @@ def dias_atraso_devolucao(data_devolucao: date, data_limite: date, conf: PontosF
 
 
 def tempo_emprestado(emp: DatasEmprestimo, hoje: date) -> int:
-    """RN52 — dias corridos entre o empréstimo e o encerramento (ou hoje, se em aberto)."""
+    """RN52 — dias corridos entre o empréstimo e o encerramento (ou hoje, se em aberto).
+    Cancelado não tem tempo emprestado: 0."""
+    if emp.cancelado:
+        return 0
     if emp.encerramento is Situacao.DEVOLVIDO:
         fim = emp.data_devolucao
     elif emp.encerramento is Situacao.NAO_DEVOLVIDO:
@@ -234,7 +244,9 @@ def tempo_emprestado(emp: DatasEmprestimo, hoje: date) -> int:
 
 
 def houve_atraso(emp: DatasEmprestimo, hoje: date, conf: PontosFacultativos) -> str:
-    """RN53 — texto da coluna "Houve atraso" do histórico."""
+    """RN53 — texto da coluna "Houve atraso" do histórico (cancelado: "Não")."""
+    if emp.cancelado:
+        return "Não"
     if emp.encerramento is Situacao.NAO_DEVOLVIDO:
         return "Não devolvido"
     if emp.encerramento is Situacao.DEVOLVIDO:

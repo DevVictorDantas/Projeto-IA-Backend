@@ -19,12 +19,14 @@ from app.rotas import (
     configuracoes,
     contas,
     contatos,
+    convites,
     emprestimos,
     objetos,
     painel,
     participacoes,
     peguei_emprestado,
     permissoes,
+    vitrine,
 )
 from app.seguranca import CABECALHO_EXPIRA_EM, CABECALHO_TOKEN
 from app.nucleo.imagens import MSG_TAMANHO_FOTO, TAMANHO_MAXIMO_FOTO
@@ -109,6 +111,8 @@ app.include_router(contatos.router)
 app.include_router(emprestimos.router)
 app.include_router(configuracoes.router)
 app.include_router(peguei_emprestado.router)
+app.include_router(vitrine.router)
+app.include_router(convites.router)
 
 
 @app.exception_handler(ErroRegra)

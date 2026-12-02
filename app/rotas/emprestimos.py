@@ -1,5 +1,5 @@
 """Empréstimos: HU08 (registrar), HU09 (renovar), HU10 (devolução), HU11 (não devolução),
-HU12 (listar e filtrar) e HU17 (excluir registro feito por engano)."""
+HU12 (listar e filtrar) e HU17 (cancelar registro feito por engano)."""
 
 from datetime import date, datetime, timedelta
 from typing import Annotated, Any
@@ -64,7 +64,8 @@ MSG_CONTAS_DIFERENTES = "O objeto e o contato precisam ser da mesma conta"  # RN
 MSG_DEVOLUCAO_ENCERRADO = "Só um empréstimo em aberto pode ter devolução registrada"  # RN32
 MSG_NAO_DEVOLUCAO_ENCERRADO = "Só um empréstimo em aberto pode ser registrado como não devolvido"  # RN38
 MSG_OBSERVACAO_ENCERRADO = "Só é possível editar a observação de um empréstimo em aberto"  # RN21
-MSG_FILTRO_INVALIDO = "Situação inválida: use Vigente, Atrasado ou Encerrado"
+MSG_FILTRO_INVALIDO = "Situação inválida: use Vigente, Atrasado, Encerrado ou Cancelado"
+MSG_JA_CANCELADO = "Este empréstimo já foi cancelado"
 MSG_LISTA_VAZIA = "Nenhum empréstimo encontrado para os filtros selecionados"  # RN43, seção 9
 
 Agora = Annotated[datetime, Depends(momento_atual)]
@@ -146,6 +147,7 @@ class NaoDevolucao(BaseModel):
 def _item(linha: dict, hoje: date, conf: PontosFacultativos) -> dict:
     emp = datas_de(linha)
     sit = situacao(emp, hoje, conf)
+    cancelado = sit is Situacao.CANCELADO
     aberto = sit in (Situacao.ATIVO, Situacao.ATRASADO)
     aviso_pendente = aberto and linha["aviso_data"] is not None and linha["aviso_recusado_em"] is None
     objeto, contato = linha["objeto_nome"], linha["contato_nome"] or CONTATO_REMOVIDO
@@ -163,10 +165,11 @@ def _item(linha: dict, hoje: date, conf: PontosFacultativos) -> dict:
         "prazo_dias": linha["prazo_dias"],
         "data_limite": linha["data_limite"],
         "vencimento_efetivo": vencimento_efetivo(emp.data_limite, conf) if aberto else None,  # RN26
-        "situacao": sit.value,  # Ativo, Atrasado, Devolvido, Não devolvido
+        "situacao": sit.value,  # Ativo, Atrasado, Devolvido, Não devolvido, Cancelado
         "situacao_filtro": situacao_filtro(sit).value,  # RN42
         "texto_prazo": texto_prazo(emp, hoje, conf) if aberto else None,  # RN23, RN28
-        "texto_lista": texto_prazo_lista(emp, hoje, conf),
+        "texto_lista": texto_prazo_lista(emp, hoje, conf, linha["cancelado_em"]),
+        "cancelado_em": linha["cancelado_em"],
         "estado_saida": linha["estado_conservacao_saida"],  # RN19
         "estado_retorno": linha["estado_conservacao_retorno"],
         "data_devolucao": linha["data_devolucao"],
@@ -181,6 +184,7 @@ def _item(linha: dict, hoje: date, conf: PontosFacultativos) -> dict:
             "editar_observacao": aberto,  # RN21
             "confirmar_devolucao": aviso_pendente,  # devolução informada por quem pegou emprestado
             "recusar_aviso": aviso_pendente,
+            "cancelar": not cancelado,  # pode cancelar em aberto ou encerrado
         },
         "aviso_devolucao": (
             {
@@ -193,9 +197,9 @@ def _item(linha: dict, hoje: date, conf: PontosFacultativos) -> dict:
         ),
         "tem_foto_devolucao": linha["tem_foto_devolucao"],
         "aviso_renovacao": "Empréstimos atrasados não podem ser renovados" if sit is Situacao.ATRASADO else None,
-        # RN60 — texto da confirmação de exclusão
-        "confirmacao_exclusao": (
-            f"Excluir o empréstimo de {objeto} para {contato}? Ele sai do histórico e não pode ser recuperado."
+        "confirmacao_cancelamento": (
+            f"Cancelar o empréstimo de {objeto} para {contato}? Ele continua no histórico do objeto, marcado como"
+            " cancelado, e deixa de contar para o status do objeto, os prazos e o painel."
         ),
     }
 
@@ -237,7 +241,7 @@ def _contato_tem_atraso(cur, contato_id: UUID, hoje: date, conf: PontosFacultati
     o atraso com um contato de mesmo nome em outra comunidade não conta.)"""
     cur.execute(
         "SELECT data_emprestimo, data_limite, encerramento FROM emprestimo"
-        " WHERE contato_id = %s AND encerramento IS NULL",
+        " WHERE contato_id = %s AND encerramento IS NULL AND cancelado_em IS NULL",
         (contato_id,),
     )
     return any(situacao(datas_de(e), hoje, conf) is Situacao.ATRASADO for e in cur.fetchall())
@@ -253,15 +257,16 @@ def listar(
     agora: Agora,
     situacao_: Annotated[
         list[str] | None,
-        Query(alias="situacao", description="Vigente, Atrasado, Encerrado (sem filtro ou vazio: todos)"),
+        Query(alias="situacao", description="Vigente, Atrasado, Encerrado, Cancelado (sem filtro ou vazio: os três primeiros)"),
     ] = None,
 ) -> dict:
     """RN42, RN43 — abre com Vigente e Atrasado, ordenada pela data limite mais próxima."""
     # FORA DA ESPEC (decisão do dono, substitui a RN43 "abre filtrada por Vigente e Atrasado"): sem
-    # filtro, ou com "?situacao=" vazio, a lista traz TODOS os empréstimos (Vigente, Atrasado e
-    # Encerrado). É assim que a tela abre no primeiro acesso; depois ela mantém o que o usuário marcou.
+    # filtro, ou com "?situacao=" vazio, a lista traz Vigente, Atrasado e Encerrado. Cancelado só
+    # aparece quando o filtro "Cancelado" é pedido.
     validos = [s.value for s in SituacaoFiltro]
-    filtros = [f for f in (situacao_ or []) if f] or validos
+    padrao = [s for s in validos if s != SituacaoFiltro.CANCELADO.value]
+    filtros = [f for f in (situacao_ or []) if f] or padrao
     if any(f not in validos for f in filtros):
         raise ErroRegra(MSG_FILTRO_INVALIDO)
     hoje = hoje_brasilia(agora)
@@ -386,7 +391,8 @@ def registrar(
         contato_atrasado = False
         if objeto:
             cur.execute(
-                "SELECT max(data_devolucao) AS d FROM emprestimo WHERE objeto_id = %s AND encerramento = 'Devolvido'",
+                "SELECT max(data_devolucao) AS d FROM emprestimo WHERE objeto_id = %s AND encerramento = 'Devolvido'"
+                " AND cancelado_em IS NULL",
                 (objeto_id,),
             )
             ultima_devolucao = cur.fetchone()["d"]  # RN16
@@ -424,7 +430,7 @@ def registrar(
         return _recarregar(cur, cur.fetchone()["id"], hoje, acesso.comunidade.id)
 
 
-# ---------- detalhe, observação e exclusão ----------
+# ---------- detalhe, observação e cancelamento ----------
 
 
 @router.get("/{emprestimo_id}")
@@ -458,28 +464,36 @@ def editar_observacao(
     """RN21 — a observação é editável enquanto o empréstimo estiver em aberto."""
     with conexao.cursor() as cur:
         linha = _buscar(cur, emprestimo_id, acesso, travar=True)
-        if linha["encerramento"] is not None:
+        if linha["encerramento"] is not None or linha["cancelado_em"] is not None:
             raise ErroRegra(MSG_OBSERVACAO_ENCERRADO, status.HTTP_409_CONFLICT)
         recusar_se(validar_observacao(dados.observacao))
         cur.execute("UPDATE emprestimo SET observacao = %s WHERE id = %s", (texto(dados.observacao) or None, emprestimo_id))
         return _recarregar(cur, emprestimo_id, hoje_brasilia(agora), acesso.comunidade.id)
 
 
-@router.delete("/{emprestimo_id}", status_code=status.HTTP_204_NO_CONTENT)
-def excluir(
+@router.post("/{emprestimo_id}/cancelamento")
+def cancelar(
     emprestimo_id: UUID,
     acesso: Annotated[Acesso, Depends(exigir_permissao("emprestimos", "excluir"))],
     conexao: Banco,
-) -> None:
-    """HU17 — RN60 a RN62. A confirmação fica na tela (texto em "confirmacao_exclusao").
+    agora: Agora,
+) -> dict:
+    """HU17 — cancela um empréstimo registrado por engano, em aberto ou encerrado. A confirmação fica
+    na tela (texto em "confirmacao_cancelamento").
 
-    Renovações saem junto (FK em cascata). Status do objeto, bloqueio do contato, RN16, painel e
-    histórico são calculados, então já refletem a exclusão (RN61). O estado de conservação do
-    objeto não muda (RN62).
+    Nada é apagado: o empréstimo fica salvo e só aparece no histórico do objeto e na lista com o
+    filtro "Cancelado". Para todo o resto (status do objeto, bloqueio do contato, RN16, painel,
+    "Peguei emprestado") ele deixa de existir. O estado de conservação do objeto não muda.
     """
     with conexao.cursor() as cur:
-        _buscar(cur, emprestimo_id, acesso, travar=True)
-        cur.execute("DELETE FROM emprestimo WHERE id = %s", (emprestimo_id,))
+        linha = _buscar(cur, emprestimo_id, acesso, travar=True)
+        if linha["cancelado_em"] is not None:
+            raise ErroRegra(MSG_JA_CANCELADO, status.HTTP_409_CONFLICT)
+        cur.execute(
+            "UPDATE emprestimo SET cancelado_em = now(), cancelado_por = %s WHERE id = %s",
+            (acesso.conta["id"], emprestimo_id),
+        )
+        return _recarregar(cur, emprestimo_id, hoje_brasilia(agora), acesso.comunidade.id)
 
 
 # ---------- HU09 — renovar ----------
@@ -531,7 +545,7 @@ def registrar_devolucao(
     hoje = hoje_brasilia(agora)
     with conexao.cursor() as cur:
         linha = _buscar(cur, emprestimo_id, acesso, travar=True)
-        if linha["encerramento"] is not None:
+        if linha["encerramento"] is not None or linha["cancelado_em"] is not None:
             raise ErroRegra(MSG_DEVOLUCAO_ENCERRADO, status.HTTP_409_CONFLICT)
         aviso_pendente = linha["aviso_data"] is not None and linha["aviso_recusado_em"] is None
         padrao = linha["aviso_data"] if aviso_pendente else hoje
@@ -595,7 +609,7 @@ def registrar_nao_devolucao(
     hoje = hoje_brasilia(agora)
     with conexao.cursor() as cur:
         linha = _buscar(cur, emprestimo_id, acesso, travar=True)
-        if linha["encerramento"] is not None:
+        if linha["encerramento"] is not None or linha["cancelado_em"] is not None:
             raise ErroRegra(MSG_NAO_DEVOLUCAO_ENCERRADO, status.HTTP_409_CONFLICT)
         data_prevista = (
             linha["data_limite"] if dados.data_prevista_devolucao in (None, "") else dados.data_prevista_devolucao
@@ -624,7 +638,9 @@ def recusar_aviso(
 ) -> None:
     """O dono não confirma a devolução informada: o aviso some, e quem informou é avisado e pode informar de novo."""
     with conexao.cursor() as cur:
-        _buscar(cur, emprestimo_id, acesso, travar=True)
+        linha = _buscar(cur, emprestimo_id, acesso, travar=True)
+        if linha["cancelado_em"] is not None:
+            raise ErroRegra(MSG_DEVOLUCAO_ENCERRADO, status.HTTP_409_CONFLICT)
         cur.execute(
             "UPDATE aviso_devolucao SET recusado_em = %s, foto = NULL WHERE emprestimo_id = %s AND recusado_em IS NULL",
             (agora, emprestimo_id),
