@@ -5,11 +5,16 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
+import psycopg2
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from psycopg2.extensions import connection as Conexao
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.db import get_conexao
+from app.nucleo.validacoes import RE_TELEFONE, texto
+from app.whatsapp.telefone import normalizar as normalizar_telefone
+from app.whatsapp.telefone import valido as telefone_valido
+from app.whatsapp.telefone import variantes as variantes_telefone
 from app.rotas.contas import MSG_SENHAS_DIFERENTES, erros_dos_dados_da_conta
 from app.seguranca import (
     MSG_CONTA_DESATIVADA,
@@ -41,6 +46,9 @@ router = APIRouter(prefix="/auth", tags=["autenticação"])
 
 MSG_AGUARDANDO_APROVACAO = "Seu cadastro ainda está aguardando aprovação"  # RN77, RN100
 MSG_ESCOLHA_COMUNIDADE = "Escolha a comunidade"  # RN77, RN103
+MSG_TELEFONE_INVALIDO = "Telefone inválido"  # mesma mensagem do contato (RN12)
+MSG_AVISOS_SEM_TELEFONE = "Informe o telefone para receber avisos pelo WhatsApp"
+MSG_TELEFONE_EM_USO = "Este telefone já está em uso por outra conta"
 
 
 # ---------- comunidade escolhida (criar conta e pedir participação) ----------
@@ -82,6 +90,8 @@ class ContaDaSessao(BaseModel):
     administrador_plataforma: bool
     comunidades: list[ComunidadeDaSessao]
     pendentes: list[ComunidadeResumo]
+    telefone: str | None  # só dígitos, com DDI (ex.: "5511987654321"); "Minha conta"
+    avisos_whatsapp: bool  # quer receber avisos pelo WhatsApp
 
 
 def nome_na_sessao(nome: str, pessoal: bool, dono_pessoal_id: UUID | None, dono_username: str | None, conta_id: UUID) -> str:
@@ -146,6 +156,8 @@ def resumo_da_sessao(conexao: Conexao, conta: dict) -> dict:
             (conta["id"],),
         )
         convidadas = cur.fetchall()
+        cur.execute("SELECT telefone, avisos_whatsapp FROM conta WHERE id = %s", (conta["id"],))
+        whatsapp = cur.fetchone()
     ja_listadas = {c["id"] for c in aprovadas}
     membro = [
         {
@@ -180,6 +192,8 @@ def resumo_da_sessao(conexao: Conexao, conta: dict) -> dict:
         "administrador_plataforma": plataforma,
         "comunidades": membro + convidado,
         "pendentes": [{"id": c["id"], "nome": c["nome"]} for c in pendentes],
+        "telefone": whatsapp["telefone"],
+        "avisos_whatsapp": whatsapp["avisos_whatsapp"],
     }
 
 
@@ -226,6 +240,65 @@ def entrar(pedido: PedidoEntrar, conexao: Annotated[Conexao, Depends(get_conexao
 def eu(conta: ContaAtual, conexao: Annotated[Conexao, Depends(get_conexao)]) -> dict:
     """Conta da sessão atual. Serve para o frontend confirmar que a sessão continua válida e
     atualizar as comunidades (participação aprovada, suspensa, comunidade desativada)."""
+    return resumo_da_sessao(conexao, conta)
+
+
+class AlteracaoMinhaConta(BaseModel):
+    """PATCH /auth/eu: só os campos enviados mudam."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    telefone: str | None = Field(default=None, max_length=40)
+    avisos_whatsapp: bool | None = None
+
+
+@router.patch("/eu", response_model=ContaDaSessao)
+def alterar_minha_conta(
+    pedido: AlteracaoMinhaConta, conta: ContaAtual, conexao: Annotated[Conexao, Depends(get_conexao)]
+) -> dict:
+    """"Minha conta": telefone e avisos pelo WhatsApp (logado, sem X-Comunidade).
+
+    O telefone chega como a pessoa digitou (formatos da RN12, com ou sem DDI) e é gravado só com
+    dígitos e o DDI 55 (ex.: "5511987654321"). Vazio = sem telefone, e os avisos são desligados.
+    Erros 422 juntos: "Telefone inválido" e "Informe o telefone para receber avisos pelo WhatsApp"
+    (avisos ligados sem telefone); telefone de outra conta (com ou sem o 9º dígito) → 409.
+    """
+    enviados = pedido.model_fields_set
+    with conexao.cursor() as cur:
+        cur.execute("SELECT telefone, avisos_whatsapp FROM conta WHERE id = %s FOR UPDATE", (conta["id"],))
+        atual = cur.fetchone()
+    telefone, avisos = atual["telefone"], atual["avisos_whatsapp"]
+    erros = []
+    if "telefone" in enviados:
+        digitado = texto(pedido.telefone)
+        if not digitado:
+            telefone = None
+            avisos = False
+        else:
+            telefone = normalizar_telefone(digitado)
+            if not (RE_TELEFONE.match(digitado) and telefone_valido(telefone)):
+                erros.append(MSG_TELEFONE_INVALIDO)
+    if "avisos_whatsapp" in enviados and pedido.avisos_whatsapp is not None:
+        avisos = pedido.avisos_whatsapp
+    if avisos and telefone is None:
+        erros.append(MSG_AVISOS_SEM_TELEFONE)
+    recusar_se(erros)
+    if telefone is not None:
+        with conexao.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM conta WHERE telefone = ANY(%s) AND id <> %s", (variantes_telefone(telefone), conta["id"])
+            )
+            if cur.fetchone():
+                raise ErroRegra(MSG_TELEFONE_EM_USO, status.HTTP_409_CONFLICT)
+    with conexao.cursor() as cur:
+        try:
+            cur.execute("SAVEPOINT minha_conta")
+            cur.execute(
+                "UPDATE conta SET telefone = %s, avisos_whatsapp = %s WHERE id = %s", (telefone, avisos, conta["id"])
+            )
+        except psycopg2.errors.UniqueViolation:  # índice único: garantia final com pedidos simultâneos
+            cur.execute("ROLLBACK TO SAVEPOINT minha_conta")
+            raise ErroRegra(MSG_TELEFONE_EM_USO, status.HTTP_409_CONFLICT) from None
     return resumo_da_sessao(conexao, conta)
 
 

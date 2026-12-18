@@ -15,6 +15,8 @@ from app.nucleo.convites import formatar_codigo, gerar_codigo
 from app.nucleo.datas import Situacao, fmt, hoje_brasilia, situacao
 from app.nucleo.validacoes import texto, validar_contato
 from app.seguranca import Acesso, exigir_permissao
+from app.whatsapp.telefone import normalizar as normalizar_telefone
+from app.whatsapp.telefone import variantes as variantes_telefone
 from app.servicos import TEXTOS_LIVRES, ErroRegra, confs_das_contas, datas_de, momento_atual, recusar_se
 
 router = APIRouter(prefix="/contatos", tags=["contatos"])
@@ -34,11 +36,19 @@ class DadosContato(BaseModel):
     telefone: Any = None
     email: Any = None
     observacao: Any = None
+    # "Avisar este contato pelo WhatsApp": padrão true no cadastro; no PUT, ausente = mantém.
+    avisar_whatsapp: bool | None = None
 
 
 def _opcional(valor: Any) -> str | None:
     t = texto(valor)
     return t or None
+
+
+def _formas(telefone: str | None) -> list[str]:
+    """Telefone do contato normalizado, com e sem o 9º dígito (para conferir o SAIR do WhatsApp)."""
+    numero = normalizar_telefone(telefone)
+    return variantes_telefone(numero) if numero else []
 
 
 def _aviso_exclusao(nome: str, encerrados: int) -> str:
@@ -76,6 +86,9 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
     )
     emprestimos = cur.fetchall()
     confs = confs_das_contas(cur, (c["conta_id"] for c in contatos), acesso.comunidade.id)
+    formas = sorted({f for c in contatos for f in _formas(c["telefone"])})
+    cur.execute("SELECT telefone FROM whatsapp_descadastro WHERE telefone = ANY(%s)", (formas,))
+    descadastrados = {linha["telefone"] for linha in cur.fetchall()}
     resumo = {i: {"abertos": 0, "encerrados": 0, "atrasado": False} for i in ids}
     for e in emprestimos:
         r = resumo[e["contato_id"]]
@@ -104,6 +117,8 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
                 "usa_o_sistema": ligacoes[c["id"]]["ligado"],
                 # só o administrador vê qual conta está ligada (o nome de usuário); o dono sabe só que usa o sistema
                 "conta_ligada": ligacoes[c["id"]]["conta_ligada"] if admin else None,
+                # o número do contato respondeu SAIR no WhatsApp: não recebe avisos nem religando a opção
+                "whatsapp_descadastrado": bool(set(_formas(c["telefone"])) & descadastrados),
                 "convite": (
                     {"codigo": formatar_codigo(ligacoes[c["id"]]["codigo"]), "expira_em": ligacoes[c["id"]]["expira_em"]}
                     if ligacoes[c["id"]]["codigo"] else None
@@ -116,7 +131,7 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
 def _buscar(cur, contato_id: UUID, acesso: Acesso) -> dict:
     """Contato ao alcance de quem pede; de outra conta ou de outra comunidade = inexistente (RN03, RN99)."""
     cur.execute(
-        "SELECT id, conta_id, nome, telefone, email, observacao FROM contato WHERE id = %s AND comunidade_id = %s",
+        "SELECT id, conta_id, nome, telefone, email, observacao, avisar_whatsapp FROM contato WHERE id = %s AND comunidade_id = %s",
         (contato_id, acesso.comunidade.id),
     )
     linha = cur.fetchone()
@@ -132,7 +147,7 @@ def listar(
     condicao, params = acesso.filtro_conta("conta_id")
     with conexao.cursor() as cur:
         cur.execute(
-            sql.SQL("SELECT id, conta_id, nome, telefone, email, observacao FROM contato WHERE {}"
+            sql.SQL("SELECT id, conta_id, nome, telefone, email, observacao, avisar_whatsapp FROM contato WHERE {}"
                     " ORDER BY lower(nome), id").format(condicao),
             params,
         )
@@ -151,10 +166,11 @@ def cadastrar(
     recusar_se(validar_contato(dados.nome, dados.telefone, dados.email, dados.observacao))
     with conexao.cursor() as cur:
         cur.execute(
-            "INSERT INTO contato (conta_id, nome, telefone, email, observacao) VALUES (%s, %s, %s, %s, %s)"
-            " RETURNING id, conta_id, nome, telefone, email, observacao",
+            "INSERT INTO contato (conta_id, nome, telefone, email, observacao, avisar_whatsapp)"
+            " VALUES (%s, %s, %s, %s, %s, %s)"
+            " RETURNING id, conta_id, nome, telefone, email, observacao, avisar_whatsapp",
             (acesso.conta_alvo, texto(dados.nome), _opcional(dados.telefone), _opcional(dados.email),
-             _opcional(dados.observacao)),
+             _opcional(dados.observacao), True if dados.avisar_whatsapp is None else dados.avisar_whatsapp),
         )
         return _resumos(cur, [cur.fetchone()], agora, acesso)[0]
 
@@ -183,10 +199,11 @@ def editar(
         _buscar(cur, contato_id, acesso)
         recusar_se(validar_contato(dados.nome, dados.telefone, dados.email, dados.observacao))
         cur.execute(
-            "UPDATE contato SET nome = %s, telefone = %s, email = %s, observacao = %s WHERE id = %s"
-            " RETURNING id, conta_id, nome, telefone, email, observacao",
+            "UPDATE contato SET nome = %s, telefone = %s, email = %s, observacao = %s,"
+            " avisar_whatsapp = coalesce(%s, avisar_whatsapp) WHERE id = %s"
+            " RETURNING id, conta_id, nome, telefone, email, observacao, avisar_whatsapp",
             (texto(dados.nome), _opcional(dados.telefone), _opcional(dados.email), _opcional(dados.observacao),
-             contato_id),
+             dados.avisar_whatsapp, contato_id),
         )
         return _resumos(cur, [cur.fetchone()], agora, acesso)[0]
 

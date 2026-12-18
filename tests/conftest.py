@@ -22,6 +22,13 @@ def segredo_jwt(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def whatsapp_desligado(monkeypatch):
+    """WhatsApp desligado em todo teste, mesmo que o .env ligue o simulador ou o WAHA (nenhum teste
+    faz rede). Os testes do WhatsApp ligam o modo com monkeypatch.setenv("WHATSAPP_MODO", ...)."""
+    monkeypatch.setenv("WHATSAPP_MODO", "desligado")
+
+
+@pytest.fixture(autouse=True)
 def bcrypt_rapido(monkeypatch):
     """Nos testes, bcrypt com custo 4 (o sistema usa 12): mesmo formato, muito mais rápido."""
     from pwdlib import PasswordHash
@@ -66,6 +73,8 @@ def banco(_banco_sessao, monkeypatch):
         cur.execute("DELETE FROM conta")
         cur.execute("DELETE FROM comunidade")
         cur.execute("DELETE FROM tentativa_codigo")  # tentativas por IP (sem conta) não saem em cascata
+        cur.execute("DELETE FROM mensagem_whatsapp")  # fila do WhatsApp e SAIR: por telefone, sem conta
+        cur.execute("DELETE FROM whatsapp_descadastro")
     yield conexao
     conexao.close()
 

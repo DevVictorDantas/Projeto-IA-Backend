@@ -40,6 +40,7 @@ from app.nucleo.validacoes import (
     validar_renovacao,
 )
 from app.seguranca import Acesso, exigir_permissao
+from app.whatsapp import avisos as avisos_whatsapp
 from app.servicos import (
     CONTATO_REMOVIDO,
     SQL_OBJETOS_COM_STATUS,
@@ -427,7 +428,9 @@ def registrar(
             )
         except psycopg2.errors.UniqueViolation:
             raise ErroRegra("Este objeto não está disponível para empréstimo") from None  # RN05
-        return _recarregar(cur, cur.fetchone()["id"], hoje, acesso.comunidade.id)
+        novo = cur.fetchone()["id"]
+        avisos_whatsapp.emprestimo_registrado(cur, novo)  # na mesma transação
+        return _recarregar(cur, novo, hoje, acesso.comunidade.id)
 
 
 # ---------- detalhe, observação e cancelamento ----------
@@ -493,6 +496,7 @@ def cancelar(
             "UPDATE emprestimo SET cancelado_em = now(), cancelado_por = %s WHERE id = %s",
             (acesso.conta["id"], emprestimo_id),
         )
+        avisos_whatsapp.emprestimo_cancelado(cur, emprestimo_id)
         return _recarregar(cur, emprestimo_id, hoje_brasilia(agora), acesso.comunidade.id)
 
 
@@ -522,6 +526,7 @@ def renovar(
             (emprestimo_id, hoje, n, anterior, nova),
         )
         cur.execute("UPDATE emprestimo SET data_limite = %s WHERE id = %s", (nova, emprestimo_id))
+        avisos_whatsapp.emprestimo_renovado(cur, emprestimo_id)
         return _recarregar(cur, emprestimo_id, hoje, acesso.comunidade.id)
 
 
@@ -591,6 +596,7 @@ def registrar_devolucao(
                 (emprestimo_id, foto),
             )
         cur.execute("DELETE FROM aviso_devolucao WHERE emprestimo_id = %s", (emprestimo_id,))
+        avisos_whatsapp.devolucao_confirmada(cur, emprestimo_id)
         return _recarregar(cur, emprestimo_id, hoje, acesso.comunidade.id)
 
 

@@ -1,5 +1,7 @@
 """Ponto de entrada da API do Empresta Aí."""
 
+import asyncio
+import contextlib
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -27,10 +29,13 @@ from app.rotas import (
     peguei_emprestado,
     permissoes,
     vitrine,
+    whatsapp,
 )
 from app.seguranca import CABECALHO_EXPIRA_EM, CABECALHO_TOKEN
 from app.nucleo.imagens import MSG_TAMANHO_FOTO, TAMANHO_MAXIMO_FOTO
 from app.servicos import ErroRegra
+from app.whatsapp import fila as fila_whatsapp
+from app.whatsapp.envio import ciclo_de_envio
 from db.criar_banco import preparar_banco
 
 log = logging.getLogger("empresta_ai")
@@ -44,7 +49,15 @@ async def ciclo_de_vida(_: FastAPI):
         preparar_banco()
     except psycopg2.Error as erro:
         log.error("Não foi possível preparar o banco: %s", erro)
+    # Avisos pelo WhatsApp: entrega da fila em segundo plano, só com WHATSAPP_MODO simulador ou waha.
+    envio = None
+    if fila_whatsapp.modo() != "desligado":
+        envio = asyncio.create_task(ciclo_de_envio())
     yield
+    if envio is not None:
+        envio.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await envio
 
 
 # Documentação interativa (/docs, /redoc, /openapi.json): ligada por padrão; em produção,
@@ -113,6 +126,8 @@ app.include_router(configuracoes.router)
 app.include_router(peguei_emprestado.router)
 app.include_router(vitrine.router)
 app.include_router(convites.router)
+app.include_router(whatsapp.router)  # webhook do WAHA (HMAC)
+app.include_router(whatsapp.simulador)  # simulador: só com WHATSAPP_MODO=simulador (senão 404)
 
 
 @app.exception_handler(ErroRegra)

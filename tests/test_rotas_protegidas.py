@@ -10,6 +10,12 @@ from app.main import app
 
 ROTAS_PUBLICAS = {
     ("POST", "/auth/entrar"), ("POST", "/auth/criar-conta"), ("GET", "/saude"), ("GET", "/comunidades/busca"),
+    # WhatsApp: o webhook do WAHA confere a assinatura HMAC (401 sem ela); o simulador é ferramenta
+    # local de demonstração e só existe com WHATSAPP_MODO=simulador (senão 404).
+    ("POST", "/whatsapp/webhook"),
+    ("GET", "/simulador-whatsapp/telefones"),
+    ("GET", "/simulador-whatsapp/conversas/{telefone}"),
+    ("POST", "/simulador-whatsapp/mensagens"),
 }
 # exigir_plataforma e exigir_admin_comunidade também dependem de conta_atual; ficam aqui pelo nome,
 # para a lista mostrar todas as proteções em uso. verificar = exigir_permissao(modulo, operacao).

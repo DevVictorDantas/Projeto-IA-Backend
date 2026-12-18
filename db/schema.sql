@@ -571,6 +571,91 @@ DO $$ BEGIN
     END IF;
 END $$;
 
+-- -----------------------------------------------------------------------------
+-- Avisos e menu pelo WhatsApp (WAHA + simulador). Tabelas de plataforma, FORA do RLS: só o
+-- backend lê (envio em segundo plano, webhook e simulador, que não têm comunidade).
+-- -----------------------------------------------------------------------------
+-- Telefone da conta: só dígitos, com DDI (ex.: 5511987654321); único quando preenchido, para o
+-- menu saber quem escreve. avisos_whatsapp: só recebe avisos se a pessoa ligar.
+ALTER TABLE conta ADD COLUMN IF NOT EXISTS telefone text;
+ALTER TABLE conta ADD COLUMN IF NOT EXISTS avisos_whatsapp boolean NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX IF NOT EXISTS conta_telefone_unico ON conta (telefone) WHERE telefone IS NOT NULL;
+-- Opção do dono no contato ("Avisar este contato pelo WhatsApp"). Contato ligado a uma conta usa o
+-- telefone e a escolha da conta.
+ALTER TABLE contato ADD COLUMN IF NOT EXISTS avisar_whatsapp boolean NOT NULL DEFAULT true;
+
+-- Fila de mensagens: os eventos inserem na mesma transação da ação; o envio em segundo plano entrega.
+-- direcao 'entrada' = palavra-chave recebida (situacao 'Recebida', nunca enviada).
+CREATE TABLE IF NOT EXISTS mensagem_whatsapp (
+    id          bigserial PRIMARY KEY,
+    telefone    text        NOT NULL,
+    texto       text        NOT NULL,
+    direcao     text        NOT NULL DEFAULT 'saida',
+    evento      text        NOT NULL,
+    situacao    text        NOT NULL DEFAULT 'Pendente',
+    tentativas  integer     NOT NULL DEFAULT 0,
+    erro        text,
+    criada_em   timestamptz NOT NULL DEFAULT clock_timestamp(),
+    enviada_em  timestamptz,
+    CONSTRAINT mensagem_whatsapp_direcao CHECK (direcao IN ('saida', 'entrada')),
+    CONSTRAINT mensagem_whatsapp_situacao CHECK (situacao IN ('Pendente', 'Enviada', 'Falhou', 'Recebida'))
+);
+CREATE INDEX IF NOT EXISTS mensagem_whatsapp_pendente_idx ON mensagem_whatsapp (id) WHERE situacao = 'Pendente';
+CREATE INDEX IF NOT EXISTS mensagem_whatsapp_telefone_idx ON mensagem_whatsapp (telefone, criada_em);
+
+-- SAIR: o número não recebe mais nada, seja qual for a configuração da conta ou do contato. Só o
+-- VOLTAR, enviado pelo próprio número, apaga a linha.
+CREATE TABLE IF NOT EXISTS whatsapp_descadastro (
+    telefone text PRIMARY KEY,
+    em       timestamptz NOT NULL DEFAULT now()
+);
+
+-- Telefone normalizado como em app/whatsapp/telefone.py: só dígitos; com 10 ou 11 dígitos (DDD +
+-- número), acrescenta o DDI 55; vazio = NULL.
+CREATE OR REPLACE FUNCTION normalizar_telefone(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE
+        WHEN d = '' THEN NULL
+        WHEN length(d) IN (10, 11) THEN '55' || d
+        ELSE d
+    END
+    FROM (SELECT regexp_replace(coalesce(t, ''), '\D', '', 'g') AS d) AS x
+$$;
+
+-- Índice do telefone dos contatos, FORA do RLS (como ligacao_convidado): o menu e o simulador
+-- precisam achar o contato pelo número sem saber a comunidade. Só ids e o número normalizado; o
+-- resto do contato continua sendo lido com app.comunidade_id definido. Mantido por gatilho em contato.
+CREATE TABLE IF NOT EXISTS telefone_contato (
+    contato_id    uuid PRIMARY KEY,
+    comunidade_id uuid NOT NULL REFERENCES comunidade (id) ON DELETE CASCADE,
+    conta_id      uuid NOT NULL REFERENCES conta (id) ON DELETE CASCADE,
+    telefone      text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS telefone_contato_telefone_idx ON telefone_contato (telefone);
+
+CREATE OR REPLACE FUNCTION espelhar_telefone_contato() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        DELETE FROM telefone_contato WHERE contato_id = OLD.id;
+        RETURN OLD;
+    END IF;
+    IF normalizar_telefone(NEW.telefone) IS NULL THEN
+        DELETE FROM telefone_contato WHERE contato_id = NEW.id;
+    ELSE
+        INSERT INTO telefone_contato (contato_id, comunidade_id, conta_id, telefone)
+        VALUES (NEW.id, NEW.comunidade_id, NEW.conta_id, normalizar_telefone(NEW.telefone))
+        ON CONFLICT (contato_id) DO UPDATE SET comunidade_id = EXCLUDED.comunidade_id, conta_id = EXCLUDED.conta_id,
+            telefone = EXCLUDED.telefone;
+    END IF;
+    RETURN NEW;
+END $$;
+
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'contato_espelha_telefone' AND tgrelid = 'contato'::regclass) THEN
+        CREATE TRIGGER contato_espelha_telefone AFTER INSERT OR UPDATE OF telefone, comunidade_id, conta_id OR DELETE
+            ON contato FOR EACH ROW EXECUTE FUNCTION espelhar_telefone_contato();
+    END IF;
+END $$;
+
 -- Permissões padrão de uma comunidade (gravadas só se a linha faltar). Administrador: tudo, com
 -- exclusivo dono. Membro: os 4 módulos do dono como o antigo perfil Dono (só os próprios dados) e
 -- "Peguei emprestado" com cadastrar e consultar. Com o RLS forçado, a gravação só passa na
@@ -667,7 +752,7 @@ BEGIN
     END LOOP;
 END $$;
 
--- Preenche as duas tabelas fora do RLS com o que já existe (ligações e convites de antes dos gatilhos).
+-- Preenche as tabelas fora do RLS com o que já existe (ligações, convites e telefones de antes dos gatilhos).
 -- Com o RLS forçado, a leitura só passa com a comunidade definida: percorre as comunidades e volta
 -- ao valor anterior. Idempotente (ON CONFLICT DO NOTHING).
 DO $$
@@ -683,6 +768,10 @@ BEGIN
         ON CONFLICT DO NOTHING;
         INSERT INTO convite_indice (codigo, comunidade_id, contato_id)
         SELECT codigo, comunidade_id, contato_id FROM convite_contato WHERE comunidade_id = c
+        ON CONFLICT DO NOTHING;
+        INSERT INTO telefone_contato (contato_id, comunidade_id, conta_id, telefone)
+        SELECT id, comunidade_id, conta_id, normalizar_telefone(telefone) FROM contato
+        WHERE comunidade_id = c AND normalizar_telefone(telefone) IS NOT NULL
         ON CONFLICT DO NOTHING;
     END LOOP;
     PERFORM set_config('app.comunidade_id', coalesce(anterior, ''), true);

@@ -26,6 +26,7 @@ from app.rotas.emprestimos import (
 )
 from app.rotas.objetos import MSG_SEM_FOTO
 from app.seguranca import Acesso, exigir_permissao
+from app.whatsapp import avisos as avisos_whatsapp
 from app.servicos import ErroRegra, confs_das_contas, consulta, momento_atual
 
 router = APIRouter(prefix="/peguei-emprestado", tags=["peguei emprestado"])
@@ -395,4 +396,5 @@ def informar_devolucao(
             " informado_por = EXCLUDED.informado_por, informado_em = EXCLUDED.informado_em, recusado_em = NULL",
             (emprestimo_id, ler_data(data), texto(comentario) or None, tratada.conteudo, acesso.conta["id"], agora),
         )
+        avisos_whatsapp.devolucao_informada(cur, emprestimo_id)
         return _itens(cur, [_um(cur, acesso, emprestimo_id)], agora, acesso.comunidade.id)[0]

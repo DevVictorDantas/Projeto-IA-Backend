@@ -1,0 +1,38 @@
+# WAHA (WhatsApp HTTP API, não oficial) para os avisos e o menu do Empresta Aí — opcional.
+# Para testes e apresentações, prefira WHATSAPP_MODO=simulador (nenhum número nem Docker).
+#
+# Uso (de dentro de backend/):
+#   1. No backend/.env: WHATSAPP_MODO=waha, WAHA_API_KEY e WHATSAPP_WEBHOOK_SEGREDO (valores longos e aleatórios).
+#   2. docker compose -f docker-compose.waha.yml --env-file .env up -d
+#   3. Abra http://localhost:3000/dashboard (usuário/senha: WAHA_DASHBOARD_USERNAME / WAHA_DASHBOARD_PASSWORD,
+#      usuário waha, senha WAHA_DASHBOARD_PASSWORD), informe a API key, inicie a sessão "default" e leia o QR code com o WhatsApp do
+#      celular (Aparelhos conectados).
+#   4. Suba a API (uvicorn app.main:app --reload): ela envia por POST /api/sendText e recebe as
+#      mensagens em POST /whatsapp/webhook, assinadas com HMAC SHA-512 (cabeçalho X-Webhook-Hmac).
+# Parar: docker compose -f docker-compose.waha.yml down (a sessão fica salva em ./.waha/sessions).
+services:
+  waha:
+    image: devlikeapro/waha
+    container_name: empresta-ai-waha
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      WHATSAPP_DEFAULT_ENGINE: WEBJS
+      WAHA_API_KEY: ${WAHA_API_KEY:?defina WAHA_API_KEY no backend/.env}
+      WAHA_DASHBOARD_USERNAME: ${WAHA_DASHBOARD_USERNAME:-waha}
+      WAHA_DASHBOARD_PASSWORD: ${WAHA_DASHBOARD_PASSWORD:?defina WAHA_DASHBOARD_PASSWORD no backend/.env (o WAHA recusa a senha padrão)}
+      # Webhook global: só o evento "message", assinado com a chave HMAC (X-Webhook-Hmac, sha512).
+      WHATSAPP_HOOK_URL: http://host.docker.internal:8000/whatsapp/webhook
+      WHATSAPP_HOOK_EVENTS: message
+      WHATSAPP_HOOK_HMAC_KEY: ${WHATSAPP_WEBHOOK_SEGREDO:?defina WHATSAPP_WEBHOOK_SEGREDO no backend/.env}
+      WHATSAPP_HOOK_RETRIES_POLICY: constant
+      WHATSAPP_HOOK_RETRIES_DELAY_SECONDS: 2
+      WHATSAPP_HOOK_RETRIES_ATTEMPTS: 3
+    extra_hosts:
+      # No Linux (e no WSL), host.docker.internal precisa ser declarado para chegar à API na máquina.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Sessão do WhatsApp: não pede o QR code a cada subida.
+      - ./.waha/sessions:/app/.sessions
+      - ./.waha/media:/tmp/whatsapp-files

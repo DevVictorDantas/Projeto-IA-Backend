@@ -12,3 +12,6 @@ dist/
 # Variáveis de ambiente
 .env
 
+
+# Sessão do WhatsApp no WAHA (docker-compose.waha.yml): dá acesso à conta, nunca vai para o Git
+.waha/

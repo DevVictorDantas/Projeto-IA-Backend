@@ -26,6 +26,7 @@ from app.seguranca import (
     ComunidadeAtual,
     exigir_permissao,
 )
+from app.whatsapp import avisos as avisos_whatsapp
 from app.servicos import (
     SQL_OBJETOS_COM_STATUS,
     ErroRegra,
@@ -231,6 +232,7 @@ def pedir(objeto_id: UUID, comunidade: ComunidadeAtual, conta: ContaAtual, conex
             cur.execute("ROLLBACK TO SAVEPOINT novo_pedido")
             raise ErroRegra(MSG_PEDIDO_ABERTO, status.HTTP_409_CONFLICT) from None
         linha = cur.fetchone()
+        avisos_whatsapp.pedido_criado(cur, linha["id"])
     return _pedido_json({**linha, "objeto_nome": objeto["nome"]})
 
 
@@ -357,7 +359,9 @@ def _responder(pedido_id: UUID, nova: str, acesso: Acesso, conexao: Conexao) -> 
             " RETURNING situacao::text AS situacao, respondido_em",
             (nova, pedido_id),
         )
-        return _pedido_json({**linha, **cur.fetchone()})
+        respondido = cur.fetchone()
+        avisos_whatsapp.pedido_respondido(cur, pedido_id)
+        return _pedido_json({**linha, **respondido})
 
 
 @router.post("/pedidos/{pedido_id}/aprovacao")
