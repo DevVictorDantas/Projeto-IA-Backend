@@ -104,7 +104,7 @@ def test_usar_codigo_ignora_o_x_comunidade_enviado(dono, criar_conta, banco):
 
 def test_usar_codigo_no_uso_pessoal_mostra_nome_de_convidado(banco, criar_conta, hoje):
     cliente.post("/auth/criar-conta", json={
-        "email": "d@exemplo.com", "username": "dona", "senha": SENHA, "confirmacao_senha": SENHA, "modo": "pessoal"})
+        "email": "d@exemplo.com", "username": "dona", "nome_completo": "Dona Maria", "senha": SENHA, "confirmacao_senha": SENHA, "modo": "pessoal"})
     dona = entrar_api("dona", SENHA)
     codigo = dona.post(f"/contatos/{novo_contato(dona, 'Ana')}/convite").json()["codigo"]
     criar_conta("ana@exemplo.com", "ana", SENHA, situacao=None)

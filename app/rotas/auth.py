@@ -11,11 +11,23 @@ from psycopg2.extensions import connection as Conexao
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.db import get_conexao
-from app.nucleo.validacoes import RE_TELEFONE, texto
+from app.nucleo.validacoes import (
+    RE_TELEFONE,
+    normalizar_cpf,
+    texto,
+    validar_apelido,
+    validar_cpf,
+    validar_nome_completo,
+)
 from app.whatsapp.telefone import normalizar as normalizar_telefone
 from app.whatsapp.telefone import valido as telefone_valido
 from app.whatsapp.telefone import variantes as variantes_telefone
-from app.rotas.contas import MSG_SENHAS_DIFERENTES, erros_dos_dados_da_conta
+from app.rotas.contas import (
+    MSG_SENHA_CURTA,
+    MSG_SENHAS_DIFERENTES,
+    SENHA_MINIMA,
+    erros_dos_dados_da_conta,
+)
 from app.seguranca import (
     MSG_CONTA_DESATIVADA,
     MSG_LOGIN_INVALIDO,
@@ -25,14 +37,18 @@ from app.seguranca import (
     ContaAtual,
     buscar_conta_para_login,
     criar_token,
+    MSG_SENHA_LONGA,
     encerrar_sessoes,
+    gerar_hash_senha,
     modulos_do_papel,
+    senha_cabe_no_bcrypt,
     senha_confere_e_atualiza,
 )
 from app.rotas.peguei_emprestado import conferir_codigo, ip_de, ligar
 from app.servicos import (
     ErroRegra,
     momento_atual,
+    MSG_CPF_USADO,
     MSG_EMAIL_USADO,
     MSG_USERNAME_USADO,
     NOME_USO_PESSOAL,
@@ -92,6 +108,11 @@ class ContaDaSessao(BaseModel):
     pendentes: list[ComunidadeResumo]
     telefone: str | None  # só dígitos, com DDI (ex.: "5511987654321"); "Minha conta"
     avisos_whatsapp: bool  # quer receber avisos pelo WhatsApp
+    # Dados pessoais (RN141, RN143), só da própria conta. apelido = o gravado (não o efetivo);
+    # cpf com os 11 dígitos. Nunca aparecem para outra pessoa.
+    nome_completo: str | None
+    apelido: str | None
+    cpf: str | None
 
 
 def nome_na_sessao(nome: str, pessoal: bool, dono_pessoal_id: UUID | None, dono_username: str | None, conta_id: UUID) -> str:
@@ -156,8 +177,10 @@ def resumo_da_sessao(conexao: Conexao, conta: dict) -> dict:
             (conta["id"],),
         )
         convidadas = cur.fetchall()
-        cur.execute("SELECT telefone, avisos_whatsapp FROM conta WHERE id = %s", (conta["id"],))
-        whatsapp = cur.fetchone()
+        cur.execute(
+            "SELECT telefone, avisos_whatsapp, nome_completo, apelido, cpf FROM conta WHERE id = %s", (conta["id"],)
+        )
+        dados = cur.fetchone()
     ja_listadas = {c["id"] for c in aprovadas}
     membro = [
         {
@@ -192,8 +215,11 @@ def resumo_da_sessao(conexao: Conexao, conta: dict) -> dict:
         "administrador_plataforma": plataforma,
         "comunidades": membro + convidado,
         "pendentes": [{"id": c["id"], "nome": c["nome"]} for c in pendentes],
-        "telefone": whatsapp["telefone"],
-        "avisos_whatsapp": whatsapp["avisos_whatsapp"],
+        "telefone": dados["telefone"],
+        "avisos_whatsapp": dados["avisos_whatsapp"],
+        "nome_completo": dados["nome_completo"],
+        "apelido": dados["apelido"],
+        "cpf": dados["cpf"],
     }
 
 
@@ -250,13 +276,21 @@ class AlteracaoMinhaConta(BaseModel):
 
     telefone: str | None = Field(default=None, max_length=40)
     avisos_whatsapp: bool | None = None
+    # Dados pessoais (RN141, RN143). O limite só barra abuso; o tamanho da espec é conferido no código.
+    nome_completo: str | None = Field(default=None, max_length=1000)
+    apelido: str | None = Field(default=None, max_length=1000)
+    cpf: str | None = Field(default=None, max_length=40)
 
 
 @router.patch("/eu", response_model=ContaDaSessao)
 def alterar_minha_conta(
     pedido: AlteracaoMinhaConta, conta: ContaAtual, conexao: Annotated[Conexao, Depends(get_conexao)]
 ) -> dict:
-    """"Minha conta": telefone e avisos pelo WhatsApp (logado, sem X-Comunidade).
+    """"Minha conta": dados pessoais, telefone e avisos pelo WhatsApp (logado, sem X-Comunidade).
+
+    Dados pessoais (RN141, RN143): nome completo enviado vazio → "Informe o nome completo" (não dá
+    para apagar); apelido ou CPF vazio = apagar. CPF com ou sem pontuação, gravado com os 11 dígitos;
+    de outra conta → 409 "Este CPF já está em uso por outra conta".
 
     O telefone chega como a pessoa digitou (formatos da RN12, com ou sem DDI) e é gravado só com
     dígitos e o DDI 55 (ex.: "5511987654321"). Vazio = sem telefone, e os avisos são desligados.
@@ -265,10 +299,23 @@ def alterar_minha_conta(
     """
     enviados = pedido.model_fields_set
     with conexao.cursor() as cur:
-        cur.execute("SELECT telefone, avisos_whatsapp FROM conta WHERE id = %s FOR UPDATE", (conta["id"],))
+        cur.execute(
+            "SELECT telefone, avisos_whatsapp, nome_completo, apelido, cpf FROM conta WHERE id = %s FOR UPDATE",
+            (conta["id"],),
+        )
         atual = cur.fetchone()
     telefone, avisos = atual["telefone"], atual["avisos_whatsapp"]
+    nome_completo, apelido, cpf = atual["nome_completo"], atual["apelido"], atual["cpf"]
     erros = []
+    if "nome_completo" in enviados:
+        erros += validar_nome_completo(pedido.nome_completo)
+        nome_completo = texto(pedido.nome_completo)
+    if "apelido" in enviados:
+        erros += validar_apelido(pedido.apelido)
+        apelido = texto(pedido.apelido) or None
+    if "cpf" in enviados:
+        erros += validar_cpf(pedido.cpf)
+        cpf = normalizar_cpf(pedido.cpf)
     if "telefone" in enviados:
         digitado = texto(pedido.telefone)
         if not digitado:
@@ -283,23 +330,85 @@ def alterar_minha_conta(
     if avisos and telefone is None:
         erros.append(MSG_AVISOS_SEM_TELEFONE)
     recusar_se(erros)
-    if telefone is not None:
-        with conexao.cursor() as cur:
+    em_uso = []
+    with conexao.cursor() as cur:
+        if cpf is not None:
+            cur.execute("SELECT 1 FROM conta WHERE cpf = %s AND id <> %s", (cpf, conta["id"]))
+            if cur.fetchone():
+                em_uso.append(MSG_CPF_USADO)
+        if telefone is not None:
             cur.execute(
                 "SELECT 1 FROM conta WHERE telefone = ANY(%s) AND id <> %s", (variantes_telefone(telefone), conta["id"])
             )
             if cur.fetchone():
-                raise ErroRegra(MSG_TELEFONE_EM_USO, status.HTTP_409_CONFLICT)
+                em_uso.append(MSG_TELEFONE_EM_USO)
+    recusar_se(em_uso, status.HTTP_409_CONFLICT)
     with conexao.cursor() as cur:
         try:
             cur.execute("SAVEPOINT minha_conta")
             cur.execute(
-                "UPDATE conta SET telefone = %s, avisos_whatsapp = %s WHERE id = %s", (telefone, avisos, conta["id"])
+                "UPDATE conta SET telefone = %s, avisos_whatsapp = %s, nome_completo = %s, apelido = %s, cpf = %s"
+                " WHERE id = %s",
+                (telefone, avisos, nome_completo, apelido, cpf, conta["id"]),
             )
-        except psycopg2.errors.UniqueViolation:  # índice único: garantia final com pedidos simultâneos
+        except psycopg2.errors.UniqueViolation as erro:  # índice único: garantia final com pedidos simultâneos
             cur.execute("ROLLBACK TO SAVEPOINT minha_conta")
-            raise ErroRegra(MSG_TELEFONE_EM_USO, status.HTTP_409_CONFLICT) from None
+            mensagem = MSG_CPF_USADO if erro.diag.constraint_name == "conta_cpf_unico" else MSG_TELEFONE_EM_USO
+            raise ErroRegra(mensagem, status.HTTP_409_CONFLICT) from None
     return resumo_da_sessao(conexao, conta)
+
+
+# ---------- alterar a própria senha (RN140) ----------
+
+MSG_INFORME_SENHA_ATUAL = "Informe a senha atual"
+MSG_SENHA_ATUAL_INCORRETA = "Senha atual incorreta"
+MSG_SENHA_IGUAL = "A nova senha deve ser diferente da atual"
+
+
+class PedidoAlterarSenha(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    senha_atual: str = Field(max_length=128)
+    nova_senha: str = Field(max_length=128)
+    confirmacao_senha: str = Field(max_length=128)
+
+
+@router.post("/senha", status_code=status.HTTP_204_NO_CONTENT)
+def alterar_senha(
+    pedido: PedidoAlterarSenha, conta: ContaAtual, conexao: Annotated[Conexao, Depends(get_conexao)], request: Request
+) -> None:
+    """HU40 "Alterar a minha senha" (RN140), em "Minha conta" (logado, sem X-Comunidade).
+
+    Exige a senha atual. Erros 422 juntos, na ordem do formulário: "Informe a senha atual" ou
+    "Senha atual incorreta"; nova senha curta ou longa (RN02); "As senhas não conferem"; "A nova
+    senha deve ser diferente da atual". Trocada a senha, as outras sessões da conta acabam (os tokens
+    emitidos antes deixam de valer) e esta continua: a resposta traz um token novo em X-Token.
+    """
+    with conexao.cursor() as cur:
+        cur.execute("SELECT senha_hash FROM conta WHERE id = %s FOR UPDATE", (conta["id"],))
+        senha_hash = cur.fetchone()["senha_hash"]
+    erros = []
+    atual_confere = False
+    if not pedido.senha_atual:
+        erros.append(MSG_INFORME_SENHA_ATUAL)
+    else:
+        atual_confere, _ = senha_confere_e_atualiza(pedido.senha_atual, senha_hash)
+        if not atual_confere:
+            erros.append(MSG_SENHA_ATUAL_INCORRETA)
+    if len(pedido.nova_senha) < SENHA_MINIMA:
+        erros.append(MSG_SENHA_CURTA)
+    elif not senha_cabe_no_bcrypt(pedido.nova_senha):
+        erros.append(MSG_SENHA_LONGA)
+    if pedido.nova_senha != pedido.confirmacao_senha:
+        erros.append(MSG_SENHAS_DIFERENTES)
+    if atual_confere and pedido.nova_senha and pedido.nova_senha == pedido.senha_atual:
+        erros.append(MSG_SENHA_IGUAL)
+    recusar_se(erros)
+    with conexao.cursor() as cur:
+        cur.execute("UPDATE conta SET senha_hash = %s WHERE id = %s", (gerar_hash_senha(pedido.nova_senha), conta["id"]))
+        encerrar_sessoes(cur, conta["id"])
+    # Token emitido depois do encerramento: só esta sessão continua (RN140).
+    request.state.token_renovado = criar_token(conta["id"], datetime.now(UTC))
 
 
 # ---------- criar conta (RN77) ----------
@@ -315,6 +424,11 @@ class PedidoCriarConta(BaseModel):
 
     email: str = Field(max_length=254)
     username: str = Field(max_length=254)
+    # RN141, RN143: nome completo obrigatório (conferido no código, para a mensagem da espec entrar
+    # na lista de erros), apelido e CPF opcionais.
+    nome_completo: str | None = Field(default=None, max_length=1000)
+    apelido: str | None = Field(default=None, max_length=1000)
+    cpf: str | None = Field(default=None, max_length=40)
     senha: str = Field(max_length=128)
     confirmacao_senha: str = Field(max_length=128)
     modo: Literal["comunidade", "pessoal", "convite"] = "comunidade"
@@ -351,7 +465,13 @@ def criar_conta(
     limite de tentativas por IP, RN85). Nos dois últimos a tela entra logo em seguida."""
     email = pedido.email.strip()
     username = pedido.username.strip()
-    erros = erros_dos_dados_da_conta(email, username, pedido.senha)
+    dados_pessoais = [
+        *validar_nome_completo(pedido.nome_completo),
+        *validar_apelido(pedido.apelido),
+        *validar_cpf(pedido.cpf),
+    ]
+    erros = erros_dos_dados_da_conta(email, username, pedido.senha, dados_pessoais)
+    cpf = normalizar_cpf(pedido.cpf)
     if pedido.senha != pedido.confirmacao_senha:
         erros.append(MSG_SENHAS_DIFERENTES)
     comunidade = convite = None
@@ -371,16 +491,27 @@ def criar_conta(
     with conexao.cursor() as cur:
         # Confere os dois antes de gravar para mostrar os dois erros juntos; o índice único segue como garantia final.
         cur.execute(
-            "SELECT bool_or(lower(email) = lower(%s)) AS email_usado, bool_or(lower(username) = lower(%s)) AS username_usado"
-            " FROM conta WHERE lower(email) = lower(%s) OR lower(username) = lower(%s)",
-            (email, username, email, username),
+            "SELECT bool_or(lower(email) = lower(%s)) AS email_usado, bool_or(lower(username) = lower(%s)) AS username_usado,"
+            " bool_or(cpf = %s) AS cpf_usado"
+            " FROM conta WHERE lower(email) = lower(%s) OR lower(username) = lower(%s) OR cpf = %s",
+            (email, username, cpf, email, username, cpf),
         )
         usados = cur.fetchone()
     recusar_se(
-        [m for usado, m in ((usados["email_usado"], MSG_EMAIL_USADO), (usados["username_usado"], MSG_USERNAME_USADO)) if usado],
+        [
+            m
+            for usado, m in (
+                (usados["email_usado"], MSG_EMAIL_USADO),
+                (usados["username_usado"], MSG_USERNAME_USADO),
+                (usados["cpf_usado"], MSG_CPF_USADO),  # RN143
+            )
+            if usado
+        ],
         status.HTTP_409_CONFLICT,
     )
-    conta = gravar_conta(conexao, email, username, pedido.senha)
+    conta = gravar_conta(
+        conexao, email, username, pedido.senha, texto(pedido.nome_completo), texto(pedido.apelido) or None, cpf
+    )
     if pedido.modo == "pessoal":
         uso = criar_uso_pessoal(conexao, conta["id"], conta["username"])
         return {**conta, "modo": "pessoal", "comunidade": {"id": uso["id"], "nome": NOME_USO_PESSOAL}}

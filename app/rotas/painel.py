@@ -44,7 +44,7 @@ def painel(
         cur.execute(
             sql.SQL(
                 "SELECT e.id, e.conta_id, e.data_emprestimo, e.data_limite, e.encerramento,"
-                " o.nome AS objeto_nome, c.nome AS contato_nome"
+                " o.nome AS objeto_nome, nome_exibido_contato(c.nome, c.conta_ligada_id) AS contato_nome"  # RN142
                 " FROM emprestimo e JOIN objeto o ON o.id = e.objeto_id LEFT JOIN contato c ON c.id = e.contato_id"
                 " WHERE e.encerramento IS NULL AND e.cancelado_em IS NULL AND {}"
             ).format(condicao),

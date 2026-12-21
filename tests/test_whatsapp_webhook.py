@@ -192,5 +192,5 @@ def test_simulador_contato_sem_conta(simulador, victor, banco, monkeypatch):
     }
     [_, saida] = cliente.get(f"/simulador-whatsapp/conversas/{TEL_CONTATO}").json()["mensagens"]
     assert saida["texto"] == (
-        "Para usar o menu, crie sua conta em http://front.teste/criar-conta e informe este telefone em Minha conta."
+        "O menu do Empresta Aí é para quem tem conta: com ela você cadastra e empresta seus objetos, pede emprestado e reserva o que outras pessoas oferecem.\nVocê continua recebendo aqui os avisos dos empréstimos registrados para você.\nSe quiser usar, crie sua conta em http://front.teste/criar-conta e informe este telefone em Minha conta.\nPara não receber mais avisos, responda SAIR."
     )

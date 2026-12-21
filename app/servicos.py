@@ -100,23 +100,35 @@ def confs_das_contas(cur, conta_ids: Iterable[UUID], comunidade_id: UUID) -> dic
 
 MSG_EMAIL_USADO = "Já existe uma conta com este e-mail"  # RN02
 MSG_USERNAME_USADO = "Já existe uma conta com este nome de usuário"  # RN74
+MSG_CPF_USADO = "Este CPF já está em uso por outra conta"  # RN143
 
 
-def gravar_conta(conexao: Conexao, email: str, username: str, senha: str) -> dict:
-    """Grava só a conta, já validada (ativa, RN66). E-mail ou usuário repetido vira 409 com a
-    mensagem da espec. A participação é gravada à parte (gravar_participacao)."""
+def gravar_conta(
+    conexao: Conexao,
+    email: str,
+    username: str,
+    senha: str,
+    nome_completo: str | None = None,
+    apelido: str | None = None,
+    cpf: str | None = None,
+) -> dict:
+    """Grava só a conta, já validada (ativa, RN66). E-mail, usuário ou CPF repetido vira 409 com a
+    mensagem da espec. A participação é gravada à parte (gravar_participacao). Os dados pessoais
+    (RN141, RN143) só vêm do criar conta do visitante; a plataforma (POST /contas) não os envia."""
     try:
         with conexao.cursor() as cur:
             cur.execute(
-                "INSERT INTO conta (email, username, senha_hash) VALUES (%s, %s, %s)"
+                "INSERT INTO conta (email, username, senha_hash, nome_completo, apelido, cpf) VALUES (%s, %s, %s, %s, %s, %s)"
                 " RETURNING id, email, username, ativa, administrador_plataforma, criado_em",
-                (email, username, gerar_hash_senha(senha)),
+                (email, username, gerar_hash_senha(senha), nome_completo, apelido, cpf),
             )
             return cur.fetchone()
     except psycopg2.errors.UniqueViolation as erro:
         # O índice único do banco é a garantia final, inclusive com dois cadastros ao mesmo tempo.
         if erro.diag.constraint_name == "conta_username_unico":
             raise HTTPException(status.HTTP_409_CONFLICT, MSG_USERNAME_USADO) from None
+        if erro.diag.constraint_name == "conta_cpf_unico":
+            raise HTTPException(status.HTTP_409_CONFLICT, MSG_CPF_USADO) from None
         raise HTTPException(status.HTTP_409_CONFLICT, MSG_EMAIL_USADO) from None
 
 
@@ -216,7 +228,8 @@ def status_objeto(
 # empréstimo mais recente. LACUNA (RN10, RN50): desempate por ordem de registro.
 SQL_OBJETOS_COM_STATUS = """
     SELECT o.id, o.conta_id, o.nome, o.categoria, o.estado_conservacao, o.observacao, o.criado_em,
-           ab.id AS emprestimo_aberto_id, ab.data_emprestimo, ab.data_limite, ct.nome AS contato_nome,
+           ab.id AS emprestimo_aberto_id, ab.data_emprestimo, ab.data_limite,
+           nome_exibido_contato(ct.nome, ct.conta_ligada_id) AS contato_nome,  -- RN142
            ult.encerramento AS ultimo_encerramento, fo.atualizada_em AS foto_atualizada_em
     FROM objeto o
     LEFT JOIN objeto_foto fo ON fo.objeto_id = o.id

@@ -115,7 +115,12 @@ def test_numero_sem_o_9_digito_casa_com_a_conta(victor, banco):
 
 def test_contato_sem_conta(simulador, dono, banco):
     novo_contato(dono, "Caio", telefone="(11) 98765-4321")
-    esperado = f"Para usar o menu, crie sua conta em {FRONT}/criar-conta e informe este telefone em Minha conta."
+    esperado = (
+        "O menu do Empresta Aí é para quem tem conta: com ela você cadastra e empresta seus objetos, pede emprestado e reserva o que outras pessoas oferecem.\n"
+        "Você continua recebendo aqui os avisos dos empréstimos registrados para você.\n"
+        f"Se quiser usar, crie sua conta em {FRONT}/criar-conta e informe este telefone em Minha conta.\n"
+        "Para não receber mais avisos, responda SAIR."
+    )
     for texto in ("MENU", "1", "2", "3", "4"):
         assert entrada(banco, TEL_CONTATO, texto) == 1
         assert ultima(banco, TEL_CONTATO) == esperado
@@ -129,6 +134,55 @@ def test_contato_sem_conta(simulador, dono, banco):
         "Pronto: este número voltou a receber avisos do Empresta Aí. Para parar, responda SAIR."
     )
     assert not with_cursor(banco, lambda cur: fila.descadastrado(cur, TEL_CONTATO))
+
+
+def test_contato_sem_conta_ve_o_que_pegou_por_comunidade(simulador, dono, criar_conta, banco, hoje):
+    """O telefone é contato em duas comunidades: a resposta lista só os empréstimos em aberto desse
+    telefone, agrupados por comunidade (por nome), sem links, e nada de outros contatos."""
+    outra = nova_comunidade(banco, "Condomínio Azul")
+    criar_conta("bruno@exemplo.com", "bruno", SENHA, comunidade=outra)
+    bruno = entrar_api("bruno", SENHA, comunidade_id=outra["id"])
+    caio = novo_contato(dono, "Caio", telefone="(11) 98765-4321")
+    caio_b = novo_contato(bruno, "Caio Lima", telefone="(11) 8765-4321")  # sem o 9º dígito
+    bia = novo_contato(dono, "Bia Lima", telefone="(11) 97777-6666")
+    emprestar(dono, novo_objeto(dono, "Dom Casmurro"), caio, "2026-11-02", 20)
+    emprestar(dono, novo_objeto(dono, "Trena"), caio, "2026-11-02", 5)
+    devolvido = emprestar(dono, novo_objeto(dono, "Já devolvido"), caio, "2026-11-02", 3)
+    assert dono.post(f"/emprestimos/{devolvido}/devolucao", json={"estado_conservacao_retorno": "Bom"}).status_code == 200
+    emprestar(dono, novo_objeto(dono, "Da Bia"), bia, "2026-11-02", 5)
+    emprestar(bruno, novo_objeto(bruno, "Furadeira", categoria="Ferramentas"), caio_b, "2026-11-02", 10)
+    esperado = (
+        "Empresta Aí — o que você pegou emprestado:\n\n"
+        "Comunidade teste:\n"
+        "- Trena, de victor, devolver até 07/11/2026\n"
+        "- Dom Casmurro, de victor, devolver até 22/11/2026\n\n"
+        "Condomínio Azul:\n"
+        "- Furadeira, de bruno, devolver até 12/11/2026\n\n"
+        "Para devolver ou combinar o prazo, fale com quem emprestou.\n"
+        f"Para cadastrar e emprestar seus próprios objetos, crie sua conta em {FRONT}/criar-conta.\n"
+        "Para não receber mais avisos, responda SAIR."
+    )
+    for texto in ("MENU", "4"):
+        assert entrada(banco, TEL_CONTATO, texto) == 1
+        assert ultima(banco, TEL_CONTATO) == esperado
+    assert "Da Bia" not in esperado and "Já devolvido" not in esperado
+
+
+def test_contato_sem_conta_descadastrado_nao_recebe_a_lista(simulador, dono, banco, hoje):
+    caio = novo_contato(dono, "Caio", telefone="(11) 98765-4321")
+    emprestar(dono, novo_objeto(dono, "Trena"), caio, "2026-11-02", 5)
+    entrada(banco, TEL_CONTATO, "SAIR")
+    assert entrada(banco, TEL_CONTATO, "MENU") == 0
+
+
+def test_contato_sem_conta_restaura_a_comunidade_do_rls(simulador, dono, banco, hoje):
+    caio = novo_contato(dono, "Caio", telefone="(11) 98765-4321")
+    emprestar(dono, novo_objeto(dono, "Trena"), caio, "2026-11-02", 5)
+    with na_comunidade(banco, dono.comunidade_id) as cur:
+        cur.execute("SELECT set_config('app.comunidade_id', '', true)")
+        menu.tratar_entrada(banco, TEL_CONTATO, "MENU")
+        cur.execute("SELECT current_setting('app.comunidade_id', true) AS c")
+        assert cur.fetchone()["c"] == ""
 
 
 # --- SAIR / VOLTAR -------------------------------------------------------------------------------

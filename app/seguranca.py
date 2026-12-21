@@ -83,7 +83,10 @@ def _segredo() -> str:
 def criar_token(conta_id: UUID | str, agora: datetime) -> tuple[str, datetime]:
     """Gera o token da sessão. Devolve o token e o momento em que expira (RN76)."""
     expira_em = agora + timedelta(minutes=JWT_EXPIRA_MINUTOS)
-    carga = {"sub": str(conta_id), "iat": agora, "exp": expira_em}
+    # "emitido": o mesmo instante do iat, com microssegundos. O iat do JWT é em segundos inteiros, e a
+    # troca de senha encerra as outras sessões mas mantém a de quem trocou, emitindo um token novo
+    # logo depois: no mesmo segundo, só a fração separa o token antigo do novo.
+    carga = {"sub": str(conta_id), "iat": agora, "exp": expira_em, "emitido": agora.timestamp()}
     return jwt.encode(carga, _segredo(), algorithm=JWT_ALGORITMO), expira_em
 
 
@@ -143,7 +146,7 @@ def conta_atual(
     if conta is None:
         raise _nao_autorizado(MSG_SEM_LOGIN)
     desde = conta.pop("sessao_valida_desde")
-    if desde is not None and carga["iat"] <= int(desde.timestamp()):
+    if desde is not None and _emitido(carga) <= desde.timestamp():
         raise _nao_autorizado(MSG_SEM_LOGIN)  # token de antes do "Sair" ou da troca de senha
     if not conta["ativa"]:
         raise _nao_autorizado(MSG_CONTA_DESATIVADA)
@@ -151,9 +154,22 @@ def conta_atual(
     return conta
 
 
-def encerrar_sessoes(cur, conta_id: UUID) -> None:
-    """Invalida todos os tokens já emitidos para a conta ("Sair", troca de senha)."""
-    cur.execute("UPDATE conta SET sessao_valida_desde = %s WHERE id = %s", (datetime.now(UTC), conta_id))
+def _emitido(carga: dict[str, Any]) -> float:
+    """Instante de emissão do token. Token sem "emitido" (de antes desta versão): o iat, que é em
+    segundos inteiros, conta como o fim daquele segundo, para continuar recusado se saiu no mesmo
+    segundo do "Sair"."""
+    emitido = carga.get("emitido")
+    if isinstance(emitido, (int, float)) and not isinstance(emitido, bool):
+        return float(emitido)
+    return float(carga["iat"]) + 0.999999
+
+
+def encerrar_sessoes(cur, conta_id: UUID) -> datetime:
+    """Invalida todos os tokens já emitidos para a conta ("Sair", troca de senha). Devolve o instante
+    a partir do qual os tokens voltam a valer."""
+    agora = datetime.now(UTC)
+    cur.execute("UPDATE conta SET sessao_valida_desde = %s WHERE id = %s", (agora, conta_id))
+    return agora
 
 
 ContaAtual = Annotated[dict, Depends(conta_atual)]

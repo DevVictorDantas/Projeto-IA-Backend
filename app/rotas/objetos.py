@@ -251,7 +251,7 @@ def historico(
         objeto = _buscar(cur, objeto_id, acesso)
         conf = confs_das_contas(cur, [objeto["conta_id"]], acesso.comunidade.id)[objeto["conta_id"]]
         cur.execute(
-            "SELECT e.*, c.nome AS contato_nome,"
+            "SELECT e.*, nome_exibido_contato(c.nome, c.conta_ligada_id) AS contato_nome,"  # RN142
             " EXISTS (SELECT 1 FROM emprestimo_foto_devolucao fd WHERE fd.emprestimo_id = e.id) AS tem_foto_devolucao"
             " FROM emprestimo e LEFT JOIN contato c ON c.id = e.contato_id"
             " WHERE e.objeto_id = %s ORDER BY e.data_emprestimo DESC, e.criado_em DESC",

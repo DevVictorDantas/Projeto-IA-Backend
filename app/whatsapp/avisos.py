@@ -22,7 +22,7 @@ RODAPE = "\n\nResponda MENU para ver as opções."
 
 SQL_EMPRESTIMO = (
     "SELECT e.id, e.comunidade_id, e.conta_id, e.contato_id, e.data_limite, o.nome AS objeto,"
-    " c.nome AS contato, c.telefone AS contato_telefone, c.avisar_whatsapp, c.conta_ligada_id,"
+    " nome_exibido_contato(c.nome, c.conta_ligada_id) AS contato, c.telefone AS contato_telefone, c.avisar_whatsapp, c.conta_ligada_id,"
     " cl.telefone AS ligada_telefone, cl.avisos_whatsapp AS ligada_avisos,"
     " d.username AS dono, d.telefone AS dono_telefone, d.avisos_whatsapp AS dono_avisos"
     " FROM emprestimo e JOIN objeto o ON o.id = e.objeto_id"

@@ -266,3 +266,49 @@ def validar_nome_justificativa(nome: Any, justificativa: Any) -> list[str]:
     if len(texto(justificativa)) > TAMANHO_JUSTIFICATIVA_DATA:
         erros.append("A justificativa deve ter até 200 caracteres")
     return erros
+
+
+# ---------- HU41 — dados pessoais da conta (RN141, RN143) ----------
+
+MSG_INFORME_NOME_COMPLETO = "Informe o nome completo"
+MSG_NOME_COMPLETO_TAMANHO = "O nome completo deve ter entre 3 e 100 caracteres"
+MSG_APELIDO_TAMANHO = "O apelido deve ter até 30 caracteres"
+MSG_CPF_INVALIDO = "CPF inválido"
+RE_CPF = re.compile(r"^(\d{3}\.?\d{3}\.?\d{3}-?\d{2})$")
+
+
+def validar_nome_completo(nome: Any) -> list[str]:
+    """RN141 — obrigatório, de 3 a 100 caracteres depois de tirar os espaços das pontas."""
+    n = texto(nome)
+    if not n:
+        return [MSG_INFORME_NOME_COMPLETO]
+    if not 3 <= len(n) <= 100:
+        return [MSG_NOME_COMPLETO_TAMANHO]
+    return []
+
+
+def validar_apelido(apelido: Any) -> list[str]:
+    """RN141 — opcional (vazio = sem apelido), até 30 caracteres."""
+    return [MSG_APELIDO_TAMANHO] if len(texto(apelido)) > 30 else []
+
+
+def normalizar_cpf(cpf: Any) -> str | None:
+    """RN143 — CPF com ou sem pontuação (000.000.000-00 ou 00000000000) → os 11 dígitos, se válido
+    (dígitos verificadores conferidos; todos os dígitos iguais é inválido). Inválido ou vazio → None."""
+    t = texto(cpf)
+    if not RE_CPF.match(t):
+        return None
+    d = re.sub(r"\D", "", t)
+    if d == d[0] * 11:
+        return None
+    for tamanho in (9, 10):  # 1º dígito verificador sobre 9 dígitos, 2º sobre 10
+        soma = sum(int(d[i]) * (tamanho + 1 - i) for i in range(tamanho))
+        verificador = (soma * 10) % 11 % 10
+        if verificador != int(d[tamanho]):
+            return None
+    return d
+
+
+def validar_cpf(cpf: Any) -> list[str]:
+    """RN143 — opcional: vazio passa; preenchido precisa ser um CPF válido."""
+    return [MSG_CPF_INVALIDO] if texto(cpf) and normalizar_cpf(cpf) is None else []

@@ -40,6 +40,7 @@ def test_entrar_com_email(victor):
         "id": str(victor["id"]), "email": "victor@exemplo.com", "username": "victor", "administrador_plataforma": False,
         "comunidades": [{"id": str(victor["comunidade_id"]), "nome": "Comunidade teste", "papel": "Membro", "modulos": MODULOS, "pessoal": False, "convidado": False}],
         "pendentes": [], "telefone": None, "avisos_whatsapp": False,
+        "nome_completo": None, "apelido": None, "cpf": None,
     }
 
 

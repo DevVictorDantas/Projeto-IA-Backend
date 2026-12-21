@@ -36,7 +36,7 @@ Abra **http://localhost:5173/simulador** (não precisa entrar). Escolha **victor
 | A9 | Como ana, em Explorar comunidade, **Quero pegar** no Catan | victor recebe "ana quer pegar Catan." Aprovando (detalhe do objeto → Pedidos), ana recebe "Seu pedido para pegar Catan foi aprovado por victor." |
 | A10 | ana: **3** | Explica a reserva e lista os pedidos pendentes dela. |
 | A11 | victor: **1** | Quantos objetos dele estão disponíveis + links de Emprestei e Meus objetos. |
-| A12 | Rafael: **MENU** | "Para usar o menu, crie sua conta em …/criar-conta e informe este telefone em Minha conta." |
+| A12 | Rafael: **MENU** | "Empresta Aí — o que você pegou emprestado:" com "Condomínio Jardim:" e "- O Hobbit, de victor, devolver até …", depois "fale com quem emprestou", o link de criar conta e o SAIR. Sem links de tela (ele não tem conta). Se ele não tivesse nada em aberto, viria "O menu do Empresta Aí é para quem tem conta…". |
 | A13 | Rafael: **SAIR** | Confirmação. Como victor, abra Contatos → Rafael: "Este contato pediu para não receber avisos" e a opção travada. Renove o empréstimo do O Hobbit: Rafael **não** recebe nada. |
 | A14 | Rafael: **VOLTAR** | Confirmação; renove de novo: agora ele recebe "victor renovou o empréstimo de O Hobbit…". |
 | A15 | Como victor, cancele um empréstimo | Quem pegou recebe "O empréstimo de … foi cancelado por victor." |

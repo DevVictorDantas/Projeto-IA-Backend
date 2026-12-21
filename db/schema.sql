@@ -656,6 +656,38 @@ DO $$ BEGIN
     END IF;
 END $$;
 
+-- -----------------------------------------------------------------------------
+-- Dados pessoais da conta (RN141, RN143): nome completo, apelido e CPF, editados só pela própria
+-- conta. Nome e apelido gravados sem espaços nas pontas; CPF só com os 11 dígitos, único quando
+-- preenchido. Contas antigas ficam sem nome completo até preencher em "Minha conta".
+-- -----------------------------------------------------------------------------
+ALTER TABLE conta ADD COLUMN IF NOT EXISTS nome_completo text
+    CONSTRAINT conta_nome_completo_tamanho CHECK (nome_completo IS NULL OR char_length(btrim(nome_completo)) BETWEEN 3 AND 100);
+ALTER TABLE conta ADD COLUMN IF NOT EXISTS apelido text
+    CONSTRAINT conta_apelido_tamanho CHECK (apelido IS NULL OR char_length(btrim(apelido)) BETWEEN 1 AND 30);
+ALTER TABLE conta ADD COLUMN IF NOT EXISTS cpf text
+    CONSTRAINT conta_cpf_formato CHECK (cpf IS NULL OR cpf ~ '^[0-9]{11}$');
+CREATE UNIQUE INDEX IF NOT EXISTS conta_cpf_unico ON conta (cpf) WHERE cpf IS NOT NULL;
+
+-- RN141: apelido efetivo da conta = o apelido, ou a primeira palavra do nome completo; NULL se a
+-- conta não tem nome completo (ou não existe).
+CREATE OR REPLACE FUNCTION apelido_efetivo(p_conta uuid) RETURNS text LANGUAGE sql STABLE AS $$
+    SELECT coalesce(apelido, (regexp_split_to_array(btrim(nome_completo), '\s+'))[1])
+    FROM conta WHERE id = p_conta AND nome_completo IS NOT NULL
+$$;
+
+-- RN142: nome do contato nas telas do dono. Ligado a uma conta com nome completo = o apelido
+-- efetivo da conta; senão o nome que o dono digitou (que nunca é sobrescrito). Só o nome: e-mail,
+-- telefone e CPF da conta nunca saem daqui.
+CREATE OR REPLACE FUNCTION nome_exibido_contato(p_nome text, p_conta_ligada uuid) RETURNS text LANGUAGE sql STABLE AS $$
+    SELECT coalesce(apelido_efetivo(p_conta_ligada), p_nome)
+$$;
+
+-- RN142: nome completo da conta ligada ao contato (NULL sem ligação ou sem nome completo).
+CREATE OR REPLACE FUNCTION nome_completo_ligado(p_conta_ligada uuid) RETURNS text LANGUAGE sql STABLE AS $$
+    SELECT nome_completo FROM conta WHERE id = p_conta_ligada
+$$;
+
 -- Permissões padrão de uma comunidade (gravadas só se a linha faltar). Administrador: tudo, com
 -- exclusivo dono. Membro: os 4 módulos do dono como o antigo perfil Dono (só os próprios dados) e
 -- "Peguei emprestado" com cadastrar e consultar. Com o RLS forçado, a gravação só passa na

@@ -9,7 +9,9 @@ Regras (decisão do dono):
   para o número que escreveu;
 - SAIR descadastra o número (whatsapp_descadastro) e confirma; VOLTAR tira o descadastro e confirma.
   Número descadastrado não recebe nenhuma outra resposta;
-- contato sem conta: SAIR e VOLTAR; para MENU e 1–4, o convite para criar a conta;
+- contato sem conta: SAIR e VOLTAR; para MENU e 1–4, a lista do que pegou emprestado e está em
+  aberto (de todos os contatos com o telefone, agrupada por comunidade) com o convite para criar a
+  conta; sem nada em aberto, só o convite;
 - conta: MENU e 1–4 respondem direto, com links já na comunidade certa. Considera o uso pessoal,
   as comunidades em que participa (Aprovada, comunidade ativa) e as em que é só convidada,
   respeitando o papel (convidado: só "Peguei emprestado"; membro: os módulos que o papel consulta)
@@ -89,6 +91,16 @@ SQL_PEGUEI_EM_ABERTO = (
     " JOIN conta d ON d.id = e.conta_id"
     " WHERE c.conta_ligada_id = %s AND e.comunidade_id = %s AND e.encerramento IS NULL AND e.cancelado_em IS NULL"
 )
+SQL_COMUNIDADE_NOME = (
+    "SELECT c.nome, c.pessoal, d.username AS dono_username FROM comunidade c"
+    " LEFT JOIN conta d ON d.id = c.dono_pessoal_id WHERE c.id = %s AND c.ativa"
+)
+SQL_CONTATO_EM_ABERTO = (
+    "SELECT e.data_limite, e.criado_em, o.nome AS objeto, d.username AS dono"
+    " FROM emprestimo e JOIN objeto o ON o.id = e.objeto_id JOIN conta d ON d.id = e.conta_id"
+    " WHERE e.contato_id = ANY(%s) AND e.comunidade_id = %s AND e.encerramento IS NULL AND e.cancelado_em IS NULL"
+    " ORDER BY e.data_limite, e.criado_em"
+)
 
 
 def _base() -> str:
@@ -96,7 +108,44 @@ def _base() -> str:
 
 
 def texto_sem_conta() -> str:
-    return f"Para usar o menu, crie sua conta em {_base()}/criar-conta e informe este telefone em Minha conta."
+    return (
+        "O menu do Empresta Aí é para quem tem conta: com ela você cadastra e empresta seus objetos, pede emprestado e reserva o que outras pessoas oferecem.\n"
+        "Você continua recebendo aqui os avisos dos empréstimos registrados para você.\n"
+        f"Se quiser usar, crie sua conta em {_base()}/criar-conta e informe este telefone em Minha conta.\n"
+        "Para não receber mais avisos, responda SAIR."
+    )
+
+
+def texto_contato_sem_conta(cur, contatos: list[dict]) -> str:
+    """Para quem não tem conta: o que pegou emprestado e está em aberto, por comunidade (cada leitura
+    com o RLS da comunidade do contato). Sem nada em aberto, o convite para criar a conta."""
+    por_comunidade: dict[UUID, list[UUID]] = {}
+    for c in contatos:
+        por_comunidade.setdefault(c["comunidade_id"], []).append(c["contato_id"])
+    blocos = []
+    for comunidade_id, ids in por_comunidade.items():
+        with _na_comunidade(cur, comunidade_id):
+            cur.execute(SQL_COMUNIDADE_NOME, (comunidade_id,))
+            comunidade = cur.fetchone()
+            if comunidade is None:
+                continue
+            cur.execute(SQL_CONTATO_EM_ABERTO, (ids, comunidade_id))
+            abertos = cur.fetchall()
+        if not abertos:
+            continue
+        nome = f"Empréstimos de {comunidade['dono_username']}" if comunidade["pessoal"] else comunidade["nome"]
+        itens = "\n".join(f"- {e['objeto']}, de {e['dono']}, devolver até {fmt(e['data_limite'])}" for e in abertos)
+        blocos.append((nome.lower(), nome, f"{nome}:\n{itens}"))
+    if not blocos:
+        return texto_sem_conta()
+    blocos.sort(key=lambda b: (b[0], b[1]))
+    return (
+        "Empresta Aí — o que você pegou emprestado:\n\n"
+        + "\n\n".join(b[2] for b in blocos)
+        + "\n\nPara devolver ou combinar o prazo, fale com quem emprestou.\n"
+        f"Para cadastrar e emprestar seus próprios objetos, crie sua conta em {_base()}/criar-conta.\n"
+        "Para não receber mais avisos, responda SAIR."
+    )
 
 
 @contextmanager
@@ -259,7 +308,8 @@ def tratar_entrada(conexao: Conexao, telefone: str, texto: str) -> int:
         return 0
     with conexao.cursor() as cur:
         conta = fila.buscar_conta_por_telefone(cur, numero)
-        if conta is None and not fila.buscar_contatos_por_telefone(cur, numero):
+        contatos = fila.buscar_contatos_por_telefone(cur, numero) if conta is None else []
+        if conta is None and not contatos:
             return 0
         fila.enfileirar(cur, numero, texto, "entrada", direcao="entrada")
         if palavra == "SAIR":
@@ -276,7 +326,7 @@ def tratar_entrada(conexao: Conexao, telefone: str, texto: str) -> int:
                 resposta += "\n" + TEXTO_VOLTAR_LIGAR_AVISOS
             return _responder(cur, numero, resposta, "voltar")
         if conta is None:
-            return _responder(cur, numero, texto_sem_conta(), "menu_sem_conta")
+            return _responder(cur, numero, texto_contato_sem_conta(cur, contatos), "menu_sem_conta")
         if palavra == "MENU":
             return _responder(cur, numero, TEXTO_MENU, "menu")
         if fila.descadastrado(cur, numero):

@@ -99,13 +99,17 @@ def _validar_senha(senha: str) -> None:
         raise _erro(status.HTTP_422_UNPROCESSABLE_CONTENT, MSG_SENHA_LONGA)
 
 
-def erros_dos_dados_da_conta(email: str, username: str, senha: str) -> list[str]:
-    """Todas as falhas de e-mail (RN02), nome de usuário (RN74) e senha (RN02), na ordem do formulário."""
+def erros_dos_dados_da_conta(email: str, username: str, senha: str, depois_do_usuario: list[str] | None = None) -> list[str]:
+    """Todas as falhas de e-mail (RN02), nome de usuário (RN74) e senha (RN02), na ordem do formulário.
+
+    depois_do_usuario: erros de campos que, no formulário, ficam entre o nome de usuário e a senha
+    (no criar conta do visitante: nome completo, apelido e CPF, RN141, RN143)."""
     erros = []
     if not EMAIL_RE.match(email):
         erros.append(MSG_EMAIL_INVALIDO)
     if not USERNAME_RE.match(username):
         erros.append(MSG_USERNAME_INVALIDO)
+    erros += depois_do_usuario or []
     if len(senha) < SENHA_MINIMA:
         erros.append(MSG_SENHA_CURTA)
     elif not senha_cabe_no_bcrypt(senha):

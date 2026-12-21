@@ -10,7 +10,7 @@ from test_acervo import emprestar, erro, novo_contato, novo_objeto
 
 cliente = TestClient(app)
 SENHA = "senha-forte-10"
-BASE = {"email": "victor@exemplo.com", "username": "victor", "senha": SENHA, "confirmacao_senha": SENHA}
+BASE = {"email": "victor@exemplo.com", "username": "victor", "nome_completo": "Victor Dantas", "senha": SENHA, "confirmacao_senha": SENHA}
 INVALIDO = "Código de convite inválido ou expirado"
 
 

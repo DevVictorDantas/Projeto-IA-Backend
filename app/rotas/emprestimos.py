@@ -74,7 +74,9 @@ Banco = Annotated[Conexao, Depends(get_conexao)]
 
 SQL_EMPRESTIMOS = """
     SELECT e.*, o.nome AS objeto_nome, o.categoria AS objeto_categoria, o.observacao AS objeto_observacao,
-           fo.atualizada_em AS foto_atualizada_em, c.nome AS contato_nome,
+           fo.atualizada_em AS foto_atualizada_em,
+           nome_exibido_contato(c.nome, c.conta_ligada_id) AS contato_nome,  -- RN142
+           c.nome AS contato_nome_cadastrado, nome_completo_ligado(c.conta_ligada_id) AS contato_nome_completo,
            av.data_devolucao AS aviso_data, av.comentario AS aviso_comentario, av.informado_em AS aviso_informado_em,
            av.recusado_em AS aviso_recusado_em, ai.username AS aviso_username,
            fd.emprestimo_id IS NOT NULL AS tem_foto_devolucao
@@ -161,7 +163,13 @@ def _item(linha: dict, hoje: date, conf: PontosFacultativos) -> dict:
             "categoria": linha["objeto_categoria"],
             "foto_atualizada_em": linha["foto_atualizada_em"],  # RN79, RN80
         },
-        "contato": {"id": linha["contato_id"], "nome": contato},  # RN54
+        # RN54, RN142: nome = o exibido; nome_cadastrado = o digitado pelo dono; nome_completo = o da conta ligada
+        "contato": {
+            "id": linha["contato_id"],
+            "nome": contato,
+            "nome_cadastrado": linha["contato_nome_cadastrado"],
+            "nome_completo": linha["contato_nome_completo"],
+        },
         "data_emprestimo": linha["data_emprestimo"],
         "prazo_dias": linha["prazo_dias"],
         "data_limite": linha["data_limite"],
@@ -299,8 +307,13 @@ def opcoes(
     with conexao.cursor() as cur:
         cur.execute(consulta(SQL_OBJETOS_COM_STATUS, condicao_o, " ORDER BY lower(o.nome)"), params_o)
         linhas_o = cur.fetchall()
-        cur.execute(sql.SQL("SELECT id, conta_id, nome FROM contato WHERE {} ORDER BY lower(nome)").format(condicao_c),
-                    params_c)
+        cur.execute(  # RN142: nome exibido, e a ordem por ele
+            sql.SQL(
+                "SELECT id, conta_id, nome_exibido_contato(nome, conta_ligada_id) AS nome FROM contato WHERE {}"
+                " ORDER BY lower(nome_exibido_contato(nome, conta_ligada_id)), id"
+            ).format(condicao_c),
+            params_c,
+        )
         linhas_c = cur.fetchall()
         confs = confs_das_contas(
             cur, [*(o["conta_id"] for o in linhas_o), *(c["conta_id"] for c in linhas_c)], acesso.comunidade.id
@@ -380,7 +393,8 @@ def registrar(
         contato = None
         if contato_id is not None:
             cur.execute(  # FOR UPDATE: RN20 sem corrida
-                "SELECT id, conta_id, nome FROM contato WHERE id = %s AND comunidade_id = %s FOR UPDATE",
+                "SELECT id, conta_id, nome_exibido_contato(nome, conta_ligada_id) AS nome FROM contato"
+                " WHERE id = %s AND comunidade_id = %s FOR UPDATE",
                 (contato_id, acesso.comunidade.id),
             )
             contato = cur.fetchone()

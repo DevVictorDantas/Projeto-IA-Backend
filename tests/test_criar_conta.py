@@ -10,7 +10,10 @@ from app.main import app
 
 cliente = TestClient(app)
 
-NOVA = {"email": "victor@exemplo.com", "username": "victor", "senha": "senha-forte-10", "confirmacao_senha": "senha-forte-10"}
+NOVA = {
+    "email": "victor@exemplo.com", "username": "victor", "nome_completo": "Victor Dantas",
+    "senha": "senha-forte-10", "confirmacao_senha": "senha-forte-10",
+}
 MSG_AGUARDANDO = "Seu cadastro ainda está aguardando aprovação"
 
 

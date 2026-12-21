@@ -102,9 +102,16 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
     for c in contatos:
         r = resumo[c["id"]]
         abertos = r["abertos"]
+        dados = {k: v for k, v in c.items() if k != "nome_exibido"}
         saida.append(
             {
-                **c,
+                **dados,
+                # RN142: nome = o exibido (apelido efetivo da conta ligada com nome completo, senão o do
+                # dono); nome_cadastrado = o que o dono digitou (é o que se edita); nome_completo = o
+                # da conta ligada, ou None. Nada mais da conta ligada (e-mail, telefone, CPF) sai daqui.
+                "nome": c["nome_exibido"],
+                "nome_cadastrado": c["nome"],
+                "nome_completo": c["nome_completo"],
                 "emprestimos_em_aberto": abertos,
                 "emprestimos_em_aberto_texto": (
                     "Nenhum empréstimo em aberto"
@@ -113,7 +120,7 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
                 ),
                 "emprestimos_encerrados": r["encerrados"],
                 "tem_atraso": r["atrasado"],  # RN20: não pode receber novos empréstimos
-                "aviso_exclusao": _aviso_exclusao(c["nome"], r["encerrados"]),
+                "aviso_exclusao": _aviso_exclusao(c["nome_exibido"], r["encerrados"]),
                 "usa_o_sistema": ligacoes[c["id"]]["ligado"],
                 # só o administrador vê qual conta está ligada (o nome de usuário); o dono sabe só que usa o sistema
                 "conta_ligada": ligacoes[c["id"]]["conta_ligada"] if admin else None,
@@ -131,7 +138,9 @@ def _resumos(cur, contatos: list[dict], agora: datetime, acesso: Acesso) -> list
 def _buscar(cur, contato_id: UUID, acesso: Acesso) -> dict:
     """Contato ao alcance de quem pede; de outra conta ou de outra comunidade = inexistente (RN03, RN99)."""
     cur.execute(
-        "SELECT id, conta_id, nome, telefone, email, observacao, avisar_whatsapp FROM contato WHERE id = %s AND comunidade_id = %s",
+        "SELECT id, conta_id, nome, telefone, email, observacao, avisar_whatsapp,"
+        " nome_exibido_contato(nome, conta_ligada_id) AS nome_exibido, nome_completo_ligado(conta_ligada_id) AS nome_completo"
+        " FROM contato WHERE id = %s AND comunidade_id = %s",
         (contato_id, acesso.comunidade.id),
     )
     linha = cur.fetchone()
@@ -147,8 +156,12 @@ def listar(
     condicao, params = acesso.filtro_conta("conta_id")
     with conexao.cursor() as cur:
         cur.execute(
-            sql.SQL("SELECT id, conta_id, nome, telefone, email, observacao, avisar_whatsapp FROM contato WHERE {}"
-                    " ORDER BY lower(nome), id").format(condicao),
+            sql.SQL(
+                "SELECT id, conta_id, nome, telefone, email, observacao, avisar_whatsapp,"
+                " nome_exibido_contato(nome, conta_ligada_id) AS nome_exibido,"
+                " nome_completo_ligado(conta_ligada_id) AS nome_completo"
+                " FROM contato WHERE {} ORDER BY lower(nome_exibido_contato(nome, conta_ligada_id)), id"  # RN142
+            ).format(condicao),
             params,
         )
         itens = _resumos(cur, cur.fetchall(), agora, acesso)
@@ -168,7 +181,8 @@ def cadastrar(
         cur.execute(
             "INSERT INTO contato (conta_id, nome, telefone, email, observacao, avisar_whatsapp)"
             " VALUES (%s, %s, %s, %s, %s, %s)"
-            " RETURNING id, conta_id, nome, telefone, email, observacao, avisar_whatsapp",
+            " RETURNING id, conta_id, nome, telefone, email, observacao, avisar_whatsapp,"
+            " nome_exibido_contato(nome, conta_ligada_id) AS nome_exibido, nome_completo_ligado(conta_ligada_id) AS nome_completo",
             (acesso.conta_alvo, texto(dados.nome), _opcional(dados.telefone), _opcional(dados.email),
              _opcional(dados.observacao), True if dados.avisar_whatsapp is None else dados.avisar_whatsapp),
         )
@@ -201,7 +215,8 @@ def editar(
         cur.execute(
             "UPDATE contato SET nome = %s, telefone = %s, email = %s, observacao = %s,"
             " avisar_whatsapp = coalesce(%s, avisar_whatsapp) WHERE id = %s"
-            " RETURNING id, conta_id, nome, telefone, email, observacao, avisar_whatsapp",
+            " RETURNING id, conta_id, nome, telefone, email, observacao, avisar_whatsapp,"
+            " nome_exibido_contato(nome, conta_ligada_id) AS nome_exibido, nome_completo_ligado(conta_ligada_id) AS nome_completo",
             (texto(dados.nome), _opcional(dados.telefone), _opcional(dados.email), _opcional(dados.observacao),
              dados.avisar_whatsapp, contato_id),
         )
