@@ -6,7 +6,11 @@
   as próprias (fromMe), grupos (@g.us), status/canais, mídia e corpo vazio. Remetente "@lid": pede
   o número ao WAHA (GET /api/{sessao}/lids/{lid}); sem número → ignorado. O resto vai para o
   tratador do menu (app/whatsapp/menu.py). Sempre 200 {respostas} quando a assinatura confere,
-  para o WAHA não repetir mensagens ignoradas.
+  para o WAHA não repetir mensagens ignoradas. Mensagem com `payload.id` já tratado (o WAHA reenviou)
+  é ignorada (RN153: ids em whatsapp_entrada_vista). Evento "session.status" grava o status da
+  sessão em whatsapp_canal.
+- GET /whatsapp/situacao (logado) — modo e situação do canal, para a tela avisar quando o WhatsApp
+  está fora ou pausado.
 - /simulador-whatsapp/... — só com WHATSAPP_MODO=simulador (senão 404 "Não encontrado"):
   telefones cadastrados, conversa de um telefone (entradas e saídas Pendentes ou Enviadas) e envio
   de uma mensagem como se viesse daquele telefone (mesmo tratador do webhook).
@@ -26,9 +30,11 @@ from psycopg2.extensions import connection as Conexao
 from pydantic import BaseModel, Field
 
 from app.db import get_conexao
+from app.seguranca import ContaAtual
 from app.whatsapp import fila, menu
+from app.whatsapp.envio import gravar_situacao
 from app.whatsapp.telefone import normalizar, variantes
-from app.whatsapp.transporte import SESSAO_PADRAO, WAHA_URL_PADRAO, TransporteWaha
+from app.whatsapp.transporte import SESSAO_PADRAO, SITUACAO_OK, WAHA_URL_PADRAO, TransporteWaha
 
 log = logging.getLogger("empresta_ai.whatsapp")
 
@@ -101,8 +107,53 @@ async def webhook(request: Request, conexao: Banco) -> dict:
 
 
 def _processar(dados: dict, conexao: Conexao) -> int:
+    evento = dados.get("event")
+    payload = dados.get("payload")
+    if evento == "session.status":
+        situacao = payload.get("status") if isinstance(payload, dict) else None
+        if isinstance(situacao, str) and situacao.strip():
+            with conexao.cursor() as cur:
+                gravar_situacao(cur, situacao.strip().upper()[:40])
+        return 0
+    if evento == "message" and isinstance(payload, dict) and isinstance(payload.get("id"), str) and payload["id"]:
+        # RN153: o id entra na mesma transação do menu (se o menu falhar, o reenvio do WAHA é tratado)
+        with conexao.cursor() as cur:
+            cur.execute(
+                "INSERT INTO whatsapp_entrada_vista (id) VALUES (%s) ON CONFLICT DO NOTHING RETURNING id",
+                (payload["id"][:200],),
+            )
+            if cur.fetchone() is None:
+                return 0
     entrada = remetente(dados)
     return menu.tratar_entrada(conexao, *entrada) if entrada else 0
+
+
+# ---------- situação do canal ----------
+
+
+@router.get("/whatsapp/situacao")
+def situacao(_: ContaAtual, conexao: Banco) -> dict:
+    """{modo, canal, desde}: canal "desligado" (modo desligado), "ok" (simulador; ou WAHA com a
+    sessão WORKING ou ainda não consultada), "pausado" (bloqueio do WhatsApp, até pausado_ate) ou
+    "fora" (sessão em outro status). desde = quando o canal ficou pausado ou fora; null nos demais."""
+    atual = fila.modo()
+    if atual == "desligado":
+        return {"modo": atual, "canal": "desligado", "desde": None}
+    if atual == "simulador":
+        return {"modo": atual, "canal": "ok", "desde": None}
+    with conexao.cursor() as cur:
+        cur.execute(
+            "SELECT situacao, atualizado_em, coalesce(pausado_ate > now(), false) AS pausado"
+            " FROM whatsapp_canal WHERE id = 1"
+        )
+        linha = cur.fetchone()
+    if linha is None:
+        return {"modo": atual, "canal": "ok", "desde": None}
+    if linha["pausado"]:
+        return {"modo": atual, "canal": "pausado", "desde": linha["atualizado_em"]}
+    if linha["situacao"] in (SITUACAO_OK, "desconhecida"):
+        return {"modo": atual, "canal": "ok", "desde": None}
+    return {"modo": atual, "canal": "fora", "desde": linha["atualizado_em"]}
 
 
 # ---------- simulador ----------

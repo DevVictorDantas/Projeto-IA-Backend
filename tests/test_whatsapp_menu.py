@@ -277,7 +277,7 @@ def test_opcao_3_pedidos_pendentes(victor, ana, banco, hoje):
     cid = victor.comunidade_id
     livro = novo_objeto(victor, "Dom Casmurro")
     emprestar(victor, livro, novo_contato(victor, "Bia"), "2026-11-02", 5)
-    assert ana.post(f"/comunidade/objetos/{livro}/pedidos").status_code == 201
+    assert ana.post(f"/comunidade/objetos/{livro}/pedidos", json={"dias": 7}).status_code == 201
     explica = (
         "3 - Quero reservar\n\n"
         "Para reservar um objeto que está emprestado, toque em Quero pegar em Explorar comunidade. "

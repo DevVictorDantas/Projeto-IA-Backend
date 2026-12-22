@@ -2,7 +2,8 @@
 # Para testes e apresentações, prefira WHATSAPP_MODO=simulador (nenhum número nem Docker).
 #
 # Uso (de dentro de backend/):
-#   1. No backend/.env: WHATSAPP_MODO=waha, WAHA_API_KEY e WHATSAPP_WEBHOOK_SEGREDO (valores longos e aleatórios).
+#   1. No backend/.env: WHATSAPP_MODO=waha, WAHA_API_KEY e WHATSAPP_WEBHOOK_SEGREDO (valores longos e aleatórios)
+#      e WHATSAPP_DESTINOS_PERMITIDOS (números que podem receber; vazia = ninguém; * = todos).
 #   2. docker compose -f docker-compose.waha.yml --env-file .env up -d
 #   3. Abra http://localhost:3000/dashboard (usuário/senha: WAHA_DASHBOARD_USERNAME / WAHA_DASHBOARD_PASSWORD,
 #      usuário waha, senha WAHA_DASHBOARD_PASSWORD), informe a API key, inicie a sessão "default" e leia o QR code com o WhatsApp do
@@ -16,15 +17,17 @@ services:
     container_name: empresta-ai-waha
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      # Só a própria máquina chega ao WAHA (painel e API); ninguém da rede local.
+      - "127.0.0.1:3000:3000"
     environment:
       WHATSAPP_DEFAULT_ENGINE: WEBJS
       WAHA_API_KEY: ${WAHA_API_KEY:?defina WAHA_API_KEY no backend/.env}
       WAHA_DASHBOARD_USERNAME: ${WAHA_DASHBOARD_USERNAME:-waha}
       WAHA_DASHBOARD_PASSWORD: ${WAHA_DASHBOARD_PASSWORD:?defina WAHA_DASHBOARD_PASSWORD no backend/.env (o WAHA recusa a senha padrão)}
-      # Webhook global: só o evento "message", assinado com a chave HMAC (X-Webhook-Hmac, sha512).
+      # Webhook global: mensagens recebidas ("message") e mudanças da sessão ("session.status", para a
+      # API saber quando o WhatsApp cai), assinado com a chave HMAC (X-Webhook-Hmac, sha512).
       WHATSAPP_HOOK_URL: http://host.docker.internal:8000/whatsapp/webhook
-      WHATSAPP_HOOK_EVENTS: message
+      WHATSAPP_HOOK_EVENTS: message,session.status
       WHATSAPP_HOOK_HMAC_KEY: ${WHATSAPP_WEBHOOK_SEGREDO:?defina WHATSAPP_WEBHOOK_SEGREDO no backend/.env}
       WHATSAPP_HOOK_RETRIES_POLICY: constant
       WHATSAPP_HOOK_RETRIES_DELAY_SECONDS: 2

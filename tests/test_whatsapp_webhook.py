@@ -4,6 +4,7 @@ simulador; formatos do contrato da API)."""
 import hashlib
 import hmac
 import json
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -40,7 +41,8 @@ def victor(dono):
 
 
 def evento(origem=f"{TEL_VICTOR}@c.us", corpo="MENU", **extra) -> dict:
-    payload = {"id": "false_x@c.us_ABC", "from": origem, "fromMe": False, "body": corpo, "hasMedia": False, **extra}
+    # id único por evento: o webhook ignora um id já tratado (RN153)
+    payload = {"id": f"false_x@c.us_{uuid.uuid4().hex}", "from": origem, "fromMe": False, "body": corpo, "hasMedia": False, **extra}
     return {"event": "message", "session": "default", "payload": payload}
 
 

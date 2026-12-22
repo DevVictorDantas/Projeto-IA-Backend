@@ -44,7 +44,7 @@ for nome, cat in [("Escada de alumínio", "Ferramentas"), ("Duna", "Livro")]:
     obj[nome] = ok(c.post("/objetos", json={"nome": nome, "categoria": cat, "estado_conservacao": "Ótimo"}, headers=ha))["id"]
 
 ct_ana = ok(c.post("/contatos", json={"nome": "Ana Souza", "telefone": "(11) 97777-2222", "email": "", "observacao": ""}, headers=hv))["id"]
-ct_raf = ok(c.post("/contatos", json={"nome": "Rafael Gomes", "telefone": "(11) 96666-3333", "email": "", "observacao": ""}, headers=hv))["id"]
+ct_raf = ok(c.post("/contatos", json={"nome": "Rafael Gomes", "telefone": "(11) 96666-3333", "email": "", "observacao": "", "avisar_whatsapp": True}, headers=hv))["id"]
 codigo = ok(c.post(f"/contatos/{ct_ana}/convite", headers=hv))["codigo"]
 ha_sem = {k: v for k, v in ha.items() if k != "X-Comunidade"}
 ok(c.post("/convites/usar", json={"codigo": codigo}, headers=ha_sem))

@@ -25,7 +25,7 @@ def livro(ana):
 
 
 def pedir(api, objeto):
-    return api.post(f"/comunidade/objetos/{objeto}/pedidos")
+    return api.post(f"/comunidade/objetos/{objeto}/pedidos", json={"dias": 7})
 
 
 def pedido_de(api, objeto) -> str:
@@ -136,9 +136,10 @@ def test_aprovar_e_recusar_so_pelo_dono(dono, ana, livro, criar_conta):
     aprovado = ana.post(f"/pedidos/{pedido}/aprovacao")
     assert aprovado.status_code == 200
     assert aprovado.json()["situacao"] == "Aprovado" and aprovado.json()["respondido_em"]
-    # aprovar um não recusa os outros, e não cria empréstimo
+    # aprovar já cria o empréstimo (revisão de 22/12) e não recusa os outros pedidos
+    [emprestimo] = ana.get("/emprestimos").json()["itens"]
+    assert aprovado.json()["emprestimo"] == {"id": emprestimo["id"]}
     assert [i["id"] for i in ana.get("/pedidos/recebidos?situacao=Pendente").json()["itens"]] == [outro]
-    assert ana.get("/emprestimos").json()["itens"] == []
     assert ana.post(f"/pedidos/{outro}/recusa").json()["situacao"] == "Recusado"
 
 

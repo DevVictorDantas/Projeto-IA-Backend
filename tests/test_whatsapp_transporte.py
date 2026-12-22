@@ -57,14 +57,24 @@ def waha_ok(me="5511900000000@c.us"):
     def responder(pedido):
         if pedido.url.path == "/api/sessions/default/me":
             return httpx.Response(200, json={"id": me, "pushName": "Victor"} if me else None)
+        if pedido.url.path == "/api/sessions/default":
+            return httpx.Response(200, json={"name": "default", "status": "WORKING"})
         return httpx.Response(201, json={"id": "true_x@c.us_ABC"})
 
     return responder
 
 
+def sem_pausa(_segundos):
+    """No lugar do time.sleep: os testes não esperam o "digitando" nem o intervalo."""
+
+
+def waha(http):
+    return TransporteWaha(URL, "chave", "default", cliente=http, dormir=sem_pausa)
+
+
 def test_waha_envia_texto():
     http, pedidos = cliente(waha_ok())
-    TransporteWaha(URL, "chave", "default", cliente=http).enviar("5511987654321", "Olá")
+    waha(http).enviar("5511987654321", "Olá")
     envio_ = [p for p in pedidos if p.url.path == "/api/sendText"]
     assert len(envio_) == 1
     assert envio_[0].method == "POST"
@@ -82,7 +92,7 @@ def test_waha_envia_para_o_chat_id_do_check_exists():
         return waha_ok()(pedido)
 
     http, pedidos = cliente(responder)
-    TransporteWaha(URL, "chave", "default", cliente=http).enviar("5586998765432", "Olá")
+    waha(http).enviar("5586998765432", "Olá")
     envio_ = [p for p in pedidos if p.url.path == "/api/sendText"]
     assert json.loads(envio_[0].content)["chatId"] == "123456789@lid"
 
@@ -95,7 +105,7 @@ def test_waha_numero_sem_whatsapp_falha_de_uma_vez():
 
     http, pedidos = cliente(responder)
     with pytest.raises(ErroEnvio) as erro:
-        TransporteWaha(URL, "chave", "default", cliente=http).enviar("5586998765432", "Olá")
+        waha(http).enviar("5586998765432", "Olá")
     assert str(erro.value) == "número sem WhatsApp"
     assert erro.value.definitivo is True
     assert all(p.url.path != "/api/sendText" for p in pedidos)
@@ -105,7 +115,7 @@ def test_waha_numero_sem_whatsapp_falha_de_uma_vez():
 def test_waha_recusa_o_numero_conectado(me):
     http, pedidos = cliente(waha_ok(me))
     with pytest.raises(ErroEnvio) as erro:
-        TransporteWaha(URL, "chave", "default", cliente=http).enviar("5511987654321", "Olá")
+        waha(http).enviar("5511987654321", "Olá")
     assert str(erro.value) == "destino é o número conectado"
     assert erro.value.definitivo is True
     assert all(p.url.path != "/api/sendText" for p in pedidos)
@@ -113,7 +123,7 @@ def test_waha_recusa_o_numero_conectado(me):
 
 def test_waha_sem_me_envia_mesmo_assim():
     http, pedidos = cliente(waha_ok(me=None))
-    TransporteWaha(URL, "", "default", cliente=http).enviar("5511987654321", "Olá")
+    TransporteWaha(URL, "", "default", cliente=http, dormir=sem_pausa).enviar("5511987654321", "Olá")
     assert any(p.url.path == "/api/sendText" for p in pedidos)
     assert "X-Api-Key" not in [p for p in pedidos if p.url.path == "/api/sendText"][0].headers
 
@@ -121,7 +131,7 @@ def test_waha_sem_me_envia_mesmo_assim():
 def test_waha_erro_http_vira_erro_de_envio():
     http, _ = cliente(lambda p: httpx.Response(500, json={"erro": "x"}))
     with pytest.raises(ErroEnvio) as erro:
-        TransporteWaha(URL, "chave", "default", cliente=http).enviar("5511987654321", "Olá")
+        waha(http).enviar("5511987654321", "Olá")
     assert erro.value.definitivo is False
 
 
@@ -131,7 +141,7 @@ def test_waha_timeout_vira_erro_de_envio():
 
     http, _ = cliente(estoura)
     with pytest.raises(ErroEnvio):
-        TransporteWaha(URL, "chave", "default", cliente=http).enviar("5511987654321", "Olá")
+        waha(http).enviar("5511987654321", "Olá")
 
 
 def test_waha_numero_do_lid():
@@ -161,6 +171,7 @@ def test_transporte_do_modo(monkeypatch):
 @pytest.fixture
 def na_fila(banco, monkeypatch):
     monkeypatch.setenv("WHATSAPP_MODO", "simulador")
+    monkeypatch.setenv("WHATSAPP_DESTINOS_PERMITIDOS", "*")  # transporte WAHA: todos liberados
 
     def _enfileirar(telefone_="5511987654321", texto="Olá"):
         with banco, banco.cursor() as cur:
@@ -186,21 +197,24 @@ def test_simulador_marca_enviada_sem_rede(na_fila, banco):
 def test_waha_falha_ate_3_tentativas_depois_falhou(na_fila, banco):
     na_fila()
     http, pedidos = cliente(lambda p: httpx.Response(200, json=None) if p.url.path.endswith("/me")
+                            else waha_ok()(p) if p.url.path == "/api/sessions/default"
                             else httpx.Response(500, json={}))
-    transporte = TransporteWaha(URL, "chave", "default", cliente=http)
+    transporte = waha(http)
     for esperado in (("Pendente", 1), ("Pendente", 2), ("Falhou", 3)):
-        envio.enviar_pendentes(transporte)
+        envio.enviar_pendentes(transporte, dormir=sem_pausa)
+        with banco, banco.cursor() as cur:  # pula a espera entre tentativas (30 s, 2 min)
+            cur.execute("UPDATE mensagem_whatsapp SET proxima_tentativa_em = now() - interval '1 second'")
         m = situacoes(banco)[0]
         assert (m["situacao"], m["tentativas"]) == esperado
     assert situacoes(banco)[0]["erro"]
-    envio.enviar_pendentes(transporte)
+    envio.enviar_pendentes(transporte, dormir=sem_pausa)
     assert len([p for p in pedidos if p.url.path == "/api/sendText"]) == 3  # Falhou não é tentada de novo
 
 
 def test_waha_destino_conectado_falha_de_uma_vez(na_fila, banco):
     na_fila()
     http, _ = cliente(waha_ok("5511987654321@c.us"))
-    envio.enviar_pendentes(TransporteWaha(URL, "chave", "default", cliente=http))
+    envio.enviar_pendentes(waha(http), dormir=sem_pausa)
     [m] = situacoes(banco)
     assert (m["situacao"], m["erro"]) == ("Falhou", "destino é o número conectado")
 
@@ -209,7 +223,7 @@ def test_waha_ok_marca_enviada(na_fila, banco):
     na_fila()
     na_fila("5521999998888", "Outra")
     http, pedidos = cliente(waha_ok())
-    assert envio.enviar_pendentes(TransporteWaha(URL, "chave", "default", cliente=http)) == 2
+    assert envio.enviar_pendentes(waha(http), dormir=sem_pausa) == 2
     assert [m["situacao"] for m in situacoes(banco)] == ["Enviada", "Enviada"]
     textos = [json.loads(p.content)["text"] for p in pedidos if p.url.path == "/api/sendText"]
     assert textos == ["Olá", "Outra"]  # ordem de criação

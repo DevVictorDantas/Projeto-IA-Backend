@@ -375,76 +375,87 @@ def registrar(
 ) -> dict:
     """HU08 — RN13 a RN21, RN73."""
     hoje = hoje_brasilia(agora)
+    with conexao.cursor() as cur:
+        return gravar_emprestimo(cur, dados, acesso, hoje)
+
+
+def gravar_emprestimo(
+    cur, dados: NovoEmprestimo, acesso: Acesso, hoje: date, avisar_quem_pegou: bool = True
+) -> dict:
+    """Miolo do registrar (HU08 — RN13 a RN21, RN73), usado também pela aprovação do pedido e pelo
+    `POST /pedidos/{id}/emprestimo`: confere objeto e contato, valida, grava, enfileira o aviso do
+    WhatsApp e devolve o empréstimo. `avisar_quem_pegou=False` (aprovação do pedido): quem pegou não
+    recebe o "registrou no Empresta Aí que te emprestou", porque já recebe o aviso da aprovação.
+    Recusa com ErroRegra; quem chama depende do rollback da conexão (get_conexao) para nada ficar gravado."""
     objeto_id, contato_id = _uuid(dados.objeto_id), _uuid(dados.contato_id)
     data_emprestimo = hoje if dados.data_emprestimo in (None, "") else dados.data_emprestimo  # RN15
-    with conexao.cursor() as cur:
-        objeto = None
-        if objeto_id is not None:
-            # trava o objeto: dois registros ao mesmo tempo não passam da RN05
-            cur.execute(
-                consulta(SQL_OBJETOS_COM_STATUS, "o.id = %s AND o.comunidade_id = %s", " FOR UPDATE OF o"),
-                (objeto_id, acesso.comunidade.id),
-            )
-            linha = cur.fetchone()
-            if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
-                raise ErroRegra(MSG_OBJETO_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
-            conf = _conf(cur, linha["conta_id"], acesso.comunidade.id)
-            objeto = objeto_com_status(linha, hoje, conf)
-        contato = None
-        if contato_id is not None:
-            cur.execute(  # FOR UPDATE: RN20 sem corrida
-                "SELECT id, conta_id, nome_exibido_contato(nome, conta_ligada_id) AS nome FROM contato"
-                " WHERE id = %s AND comunidade_id = %s FOR UPDATE",
-                (contato_id, acesso.comunidade.id),
-            )
-            contato = cur.fetchone()
-            if contato is None or not acesso.pode_agir_na_conta(contato["conta_id"]):
-                raise ErroRegra(MSG_CONTATO_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
-        if objeto and contato and objeto["conta_id"] != contato["conta_id"]:
-            raise ErroRegra(MSG_CONTAS_DIFERENTES)  # RN73
-        ultima_devolucao = None
-        contato_atrasado = False
-        if objeto:
-            cur.execute(
-                "SELECT max(data_devolucao) AS d FROM emprestimo WHERE objeto_id = %s AND encerramento = 'Devolvido'"
-                " AND cancelado_em IS NULL",
-                (objeto_id,),
-            )
-            ultima_devolucao = cur.fetchone()["d"]  # RN16
-        if contato:
-            conf_contato = _conf(cur, contato["conta_id"], acesso.comunidade.id)
-            contato_atrasado = _contato_tem_atraso(cur, contato_id, hoje, conf_contato)  # RN20
-        ctx = ContextoEmprestimo(
-            hoje=hoje,
-            status_objeto=objeto["status"] if objeto else None,
-            contato_informado=contato is not None,
-            contato_atrasado=contato_atrasado,
-            nome_contato=contato["nome"] if contato else "",
-            ultima_devolucao=ultima_devolucao,
+    objeto = None
+    if objeto_id is not None:
+        # trava o objeto: dois registros ao mesmo tempo não passam da RN05
+        cur.execute(
+            consulta(SQL_OBJETOS_COM_STATUS, "o.id = %s AND o.comunidade_id = %s", " FOR UPDATE OF o"),
+            (objeto_id, acesso.comunidade.id),
         )
-        recusar_se(validar_emprestimo(data_emprestimo, dados.prazo_dias, dados.observacao, ctx))
-        inicio = ler_data(data_emprestimo)
-        prazo = inteiro_minimo_1(dados.prazo_dias)
-        try:
-            cur.execute(
-                "INSERT INTO emprestimo (conta_id, objeto_id, contato_id, data_emprestimo, prazo_dias, data_limite,"
-                " estado_conservacao_saida, observacao) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                (
-                    objeto["conta_id"],
-                    objeto_id,
-                    contato_id,
-                    inicio,
-                    prazo,
-                    inicio + timedelta(days=prazo),  # RN18
-                    objeto["estado_conservacao"],  # RN19: cópia no momento da saída
-                    texto(dados.observacao) or None,
-                ),
-            )
-        except psycopg2.errors.UniqueViolation:
-            raise ErroRegra("Este objeto não está disponível para empréstimo") from None  # RN05
-        novo = cur.fetchone()["id"]
-        avisos_whatsapp.emprestimo_registrado(cur, novo)  # na mesma transação
-        return _recarregar(cur, novo, hoje, acesso.comunidade.id)
+        linha = cur.fetchone()
+        if linha is None or not acesso.pode_agir_na_conta(linha["conta_id"]):
+            raise ErroRegra(MSG_OBJETO_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
+        conf = _conf(cur, linha["conta_id"], acesso.comunidade.id)
+        objeto = objeto_com_status(linha, hoje, conf)
+    contato = None
+    if contato_id is not None:
+        cur.execute(  # FOR UPDATE: RN20 sem corrida
+            "SELECT id, conta_id, nome_exibido_contato(nome, conta_ligada_id) AS nome FROM contato"
+            " WHERE id = %s AND comunidade_id = %s FOR UPDATE",
+            (contato_id, acesso.comunidade.id),
+        )
+        contato = cur.fetchone()
+        if contato is None or not acesso.pode_agir_na_conta(contato["conta_id"]):
+            raise ErroRegra(MSG_CONTATO_NAO_ENCONTRADO, status.HTTP_404_NOT_FOUND)
+    if objeto and contato and objeto["conta_id"] != contato["conta_id"]:
+        raise ErroRegra(MSG_CONTAS_DIFERENTES)  # RN73
+    ultima_devolucao = None
+    contato_atrasado = False
+    if objeto:
+        cur.execute(
+            "SELECT max(data_devolucao) AS d FROM emprestimo WHERE objeto_id = %s AND encerramento = 'Devolvido'"
+            " AND cancelado_em IS NULL",
+            (objeto_id,),
+        )
+        ultima_devolucao = cur.fetchone()["d"]  # RN16
+    if contato:
+        conf_contato = _conf(cur, contato["conta_id"], acesso.comunidade.id)
+        contato_atrasado = _contato_tem_atraso(cur, contato_id, hoje, conf_contato)  # RN20
+    ctx = ContextoEmprestimo(
+        hoje=hoje,
+        status_objeto=objeto["status"] if objeto else None,
+        contato_informado=contato is not None,
+        contato_atrasado=contato_atrasado,
+        nome_contato=contato["nome"] if contato else "",
+        ultima_devolucao=ultima_devolucao,
+    )
+    recusar_se(validar_emprestimo(data_emprestimo, dados.prazo_dias, dados.observacao, ctx))
+    inicio = ler_data(data_emprestimo)
+    prazo = inteiro_minimo_1(dados.prazo_dias)
+    try:
+        cur.execute(
+            "INSERT INTO emprestimo (conta_id, objeto_id, contato_id, data_emprestimo, prazo_dias, data_limite,"
+            " estado_conservacao_saida, observacao) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (
+                objeto["conta_id"],
+                objeto_id,
+                contato_id,
+                inicio,
+                prazo,
+                inicio + timedelta(days=prazo),  # RN18
+                objeto["estado_conservacao"],  # RN19: cópia no momento da saída
+                texto(dados.observacao) or None,
+            ),
+        )
+    except psycopg2.errors.UniqueViolation:
+        raise ErroRegra("Este objeto não está disponível para empréstimo") from None  # RN05
+    novo = cur.fetchone()["id"]
+    avisos_whatsapp.emprestimo_registrado(cur, novo, avisar_quem_pegou)  # na mesma transação
+    return _recarregar(cur, novo, hoje, acesso.comunidade.id)
 
 
 # ---------- detalhe, observação e cancelamento ----------
@@ -468,6 +479,24 @@ def detalhar(
         )
         item["renovacoes"] = cur.fetchall()  # RN31
     return item
+
+
+@router.get("/{emprestimo_id}/avisos-whatsapp")
+def avisos_whatsapp_do_emprestimo(
+    emprestimo_id: UUID,
+    acesso: Annotated[Acesso, Depends(exigir_permissao("emprestimos", "consultar"))],
+    conexao: Banco,
+) -> dict:
+    """Avisos do WhatsApp enviados (ou na fila) sobre o empréstimo, mais novos primeiro, até 50.
+    Mesmo alcance do detalhe; nunca devolve o telefone."""
+    with conexao.cursor() as cur:
+        _buscar(cur, emprestimo_id, acesso)
+        cur.execute(
+            "SELECT id, evento, papel, texto, situacao, criada_em, enviada_em, erro FROM mensagem_whatsapp"
+            " WHERE emprestimo_id = %s AND direcao = 'saida' ORDER BY criada_em DESC, id DESC LIMIT 50",
+            (emprestimo_id,),
+        )
+        return {"itens": cur.fetchall()}
 
 
 @router.patch("/{emprestimo_id}")

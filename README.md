@@ -10,6 +10,9 @@ Este repositório tem a **API** (Python + FastAPI + PostgreSQL) e os documentos 
 - `espec.md` — especificação do MVP (histórias de usuário, regras de negócio e decisões).
 - `index.html` — protótipo funcional em HTML único (abre direto no navegador).
 - `prompts.md` — registro dos prompts da fase de especificação.
+- `prompts-whatsapp.md` — registro dos prompts da fase do canal de WhatsApp.
+- `TESTE-WHATSAPP.md` — passo a passo de teste dos avisos, lembretes e menu pelo WhatsApp.
+- `docker-compose.waha.yml` — o WAHA (WhatsApp não oficial), opcional.
 
 ## Como rodar a API
 
@@ -37,6 +40,67 @@ Testes (criam e apagam um banco descartável `<DB_NAME>_teste`):
 source venv/bin/activate
 python -m pytest
 ```
+
+## WhatsApp (opcional)
+
+O sistema avisa pelo WhatsApp quem pegou emprestado e o dono quando um empréstimo ou um pedido muda, manda sozinho um **lembrete 2 dias antes da data limite** e **avisos de atraso no 1º, no 4º e no 7º dia** (só das 9h às 20h de Brasília, sem repetir), e responde às palavras-chave **MENU**, **1** a **4**, **SAIR** e **VOLTAR**. As regras estão no `espec.md` (RN129–RN139 e RN145–RN153); o passo a passo completo de teste está em [TESTE-WHATSAPP.md](TESTE-WHATSAPP.md).
+
+### Modos (`WHATSAPP_MODO` no `.env`)
+
+| Modo | O que faz | Precisa de |
+| --- | --- | --- |
+| `desligado` (padrão; sempre nos testes automáticos) | Nada é enfileirado, gerado nem respondido | — |
+| `simulador` | As mensagens ficam só no banco; a tela `/simulador` do frontend mostra as conversas de dois telefones lado a lado. Nada sai da máquina | Só a API e o frontend |
+| `waha` | Envia e recebe por um número real ligado ao WAHA por QR code | Docker e o WAHA (`docker-compose.waha.yml`) |
+
+Com o modo diferente de `desligado`, a API roda em segundo plano o envio da fila (a cada poucos segundos) e a rotina dos lembretes (logo na subida e depois a cada 10 minutos, nas comunidades ativas).
+
+### Variáveis
+
+Todas no `backend/.env` (modelo em `.env.example`; o `.env` não vai para o Git):
+
+- `WHATSAPP_MODO` — `desligado`, `simulador` ou `waha`.
+- `FRONTEND_URL` — base dos links das mensagens.
+- `WHATSAPP_DESTINOS_PERMITIDOS` — **só no modo waha, e obrigatória**: os números que podem receber mensagem, separados por vírgula, com DDI e DDD (ex.: `55DDNNNNNNNNN,55DDNNNNNNNNN`; com ou sem o 9º dígito). Vazia = ninguém recebe (as mensagens ficam "Falhou" com "destino fora da lista de permitidos"); `*` libera todos. No simulador não vale.
+- `WAHA_URL` (padrão `http://localhost:3000`), `WAHA_API_KEY`, `WAHA_SESSAO` (`default`), `WHATSAPP_WEBHOOK_SEGREDO` (chave HMAC do webhook) e `WAHA_DASHBOARD_PASSWORD` — só no modo waha. Gere as chaves com `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+### Aviso: número pessoal
+
+Não há chip de testes: no modo waha, o WAHA fica ligado ao **número pessoal** do dono do projeto. É uma API **não oficial**: o WhatsApp pode bloquear o número, e o WAHA enxerga todas as conversas dele. Para diminuir o risco, no modo waha o sistema só manda mensagem para números da lista de permitidos, cadastrados e com consentimento; manda uma por vez, com intervalo de 5 segundos, "digitando..." antes, no máximo 10 por número por hora (as seguintes esperam 10 minutos), e pausa 30 minutos se o WhatsApp bloquear (resposta 429 ou erros 463/475); ignora as conversas comuns; e o WAHA só escuta em `127.0.0.1`. No simulador nenhuma dessas travas se aplica (nada sai da máquina). As mensagens para o próprio número conectado não são enviadas: o dono vê os próprios avisos e lembretes no painel, no detalhe do empréstimo e em **Minha conta**. Para apresentações, prefira o simulador.
+
+### Demonstração com o simulador
+
+1. Banco descartável e API: `createdb empresta_ai_manual` e, em `backend/`,
+   `DB_NAME=empresta_ai_manual WHATSAPP_MODO=simulador venv/bin/uvicorn app.main:app --port 8000`.
+2. Frontend (`npm run dev` em `frontend/`) e dados de teste: `venv/bin/python scripts/semear_whatsapp.py` (com a API no ar).
+3. Abra http://localhost:5173/simulador e escolha dois telefones (ex.: **victor** e **ana**).
+4. **Aviso de uma ação:** em outra aba, entre como victor e registre um empréstimo para a Ana: a mensagem aparece nos dois aparelhos em poucos segundos.
+5. **Lembrete:** a rotina roda sozinha a cada 10 minutos, mas o prazo de verdade só chega daqui a dias. Para forçar, chame a rotina com uma data escolhida (abaixo).
+6. **Menu:** no aparelho da Ana, mande `MENU`, depois `4`; mande `oi` e veja que nada é respondido. `SAIR` para tudo para aquele número; `VOLTAR` desfaz.
+7. **O que foi enviado:** em **Minha conta** (cartão da conta no rodapé do menu), "Últimos avisos para o seu número"; no detalhe do empréstimo, o cartão "Avisos pelo WhatsApp".
+
+#### Forçar um lembrete
+
+Com a API no mesmo banco e no mesmo modo, rode em `backend/` (troque a data: **2 dias antes da data limite** de um empréstimo em aberto, ou **1, 4 ou 7 dias depois** do vencimento para os avisos de atraso; a hora precisa estar entre 9h e 19h59):
+
+```bash
+DB_NAME=empresta_ai_manual WHATSAPP_MODO=simulador venv/bin/python -c "from datetime import datetime; from zoneinfo import ZoneInfo; from app.db import conectar; from app.whatsapp.lembretes import gerar_lembretes; c = conectar(); print(gerar_lembretes(c, datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo('America/Sao_Paulo')))); c.close()"
+```
+
+O número impresso é quantas mensagens foram para a fila; o envio da API as entrega em seguida. Rodar de novo com a mesma data imprime `0`: o lembrete nunca se repete. Os avisos de atraso só saem nas faixas deles (1º a 3º dia, 4º a 6º, 7º a 9º); depois do 9º dia, nenhum. O empréstimo precisa ter sido registrado antes do dia escolhido (no próprio dia do registro não há lembrete, porque o aviso do registro já trouxe a data).
+
+### Demonstração com o WAHA (número real)
+
+1. No `backend/.env`: `WHATSAPP_MODO=waha`, `WAHA_API_KEY`, `WHATSAPP_WEBHOOK_SEGREDO`, `WAHA_DASHBOARD_PASSWORD` e `WHATSAPP_DESTINOS_PERMITIDOS` com o número de quem vai receber na demo.
+2. Suba o WAHA (Docker): `docker compose -f docker-compose.waha.yml --env-file .env up -d`. Ele escuta só em `127.0.0.1:3000` e manda ao backend os eventos `message` e `session.status`, assinados com HMAC.
+3. Abra http://localhost:3000/dashboard (usuário `waha`, senha `WAHA_DASHBOARD_PASSWORD`), informe a API key, inicie a sessão `default` e leia o QR code no celular (WhatsApp → Aparelhos conectados).
+4. Suba a API ouvindo fora do localhost, para o contêiner alcançá-la: `DB_NAME=empresta_ai_manual WHATSAPP_MODO=waha venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000`.
+5. Cadastre um contato com o número da lista (marcando "A pessoa concordou em receber avisos pelo WhatsApp" só depois de perguntar a ela) e registre um empréstimo: a mensagem chega no celular dela. Para o lembrete, use o comando acima com `WHATSAPP_MODO=waha`.
+6. **Trava:** um contato com número fora da lista → no detalhe do empréstimo, o aviso aparece como "Não entregue" ("destino fora da lista de permitidos").
+7. **Canal fora do ar:** pare o WAHA com `docker compose -f docker-compose.waha.yml stop` (ou pare só a sessão no dashboard, Stop). Registre um empréstimo: ele é salvo normalmente, a mensagem fica "Aguardando" (sem gastar tentativa) e **Minha conta** mostra "Os avisos pelo WhatsApp estão fora do ar no momento…". Suba de novo (`docker compose -f docker-compose.waha.yml --env-file .env up -d`, ou Start na sessão): a nota some e a fila é enviada. As 3 tentativas (com 30 segundos e 2 minutos de espera) só se gastam quando o WAHA está no ar e responde com erro (ex.: "WAHA respondeu 500").
+8. Para encerrar: `docker compose -f docker-compose.waha.yml down` (a sessão fica em `backend/.waha/`, fora do Git; apague a pasta e remova o aparelho no celular para desconectar de vez).
+
+Se algo não chegar: `docker logs empresta-ai-waha` e a tabela `mensagem_whatsapp` (coluna `erro`). Os logs da API, do uvicorn e do httpx não mostram telefones: um filtro os troca por `[telefone]` e `[chat]` (o httpx só registra avisos e erros).
 
 ## Frontend
 

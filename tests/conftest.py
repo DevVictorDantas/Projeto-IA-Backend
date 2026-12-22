@@ -75,6 +75,9 @@ def banco(_banco_sessao, monkeypatch):
         cur.execute("DELETE FROM tentativa_codigo")  # tentativas por IP (sem conta) não saem em cascata
         cur.execute("DELETE FROM mensagem_whatsapp")  # fila do WhatsApp e SAIR: por telefone, sem conta
         cur.execute("DELETE FROM whatsapp_descadastro")
+        cur.execute("DELETE FROM aviso_prazo")  # lembretes já gerados: só ids, fora do RLS
+        cur.execute("DELETE FROM whatsapp_canal")  # situação do canal e pausa (uma linha só)
+        cur.execute("DELETE FROM whatsapp_entrada_vista")  # ids das mensagens recebidas já tratadas
     yield conexao
     conexao.close()
 

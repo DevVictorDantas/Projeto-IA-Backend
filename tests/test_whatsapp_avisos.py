@@ -50,7 +50,7 @@ def png() -> bytes:
 
 @pytest.fixture
 def cena(dono):
-    contato = novo_contato(dono, "Ana Souza", telefone="(11) 98765-4321")
+    contato = novo_contato(dono, "Ana Souza", telefone="(11) 98765-4321", avisar_whatsapp=True)
     livro = novo_objeto(dono, "Dom Casmurro")
     return {"contato": contato, "livro": livro}
 
@@ -145,13 +145,15 @@ def test_descadastrado_nao_recebe_nem_religando(simulador, cena, dono, banco):
     assert dono.get(f"/contatos/{cena['contato']}").json()["whatsapp_descadastrado"] is False
 
 
-def test_contato_avisar_whatsapp_padrao_e_put(dono, cena):
+def test_contato_avisar_whatsapp_padrao_e_put(dono):
+    contato = novo_contato(dono, "Ana Souza", telefone="(11) 98765-4321")
     item = dono.get("/contatos").json()["itens"][0]
-    assert (item["avisar_whatsapp"], item["whatsapp_descadastrado"]) == (True, False)
-    url = f"/contatos/{cena['contato']}"
-    assert dono.put(url, json={"nome": "Ana Souza", "avisar_whatsapp": False}).json()["avisar_whatsapp"] is False
-    assert dono.put(url, json={"nome": "Ana"}).json()["avisar_whatsapp"] is False  # PUT sem o campo mantém
-    assert dono.put(url, json={"nome": "Ana", "avisar_whatsapp": True}).json()["avisar_whatsapp"] is True
+    assert (item["avisar_whatsapp"], item["whatsapp_descadastrado"]) == (False, False)  # RN152: desmarcado por padrão
+    url = f"/contatos/{contato}"
+    assert dono.put(url, json={"nome": "Ana Souza", "avisar_whatsapp": True}).json()["avisar_whatsapp"] is True
+    assert dono.put(url, json={"nome": "Ana"}).json()["avisar_whatsapp"] is True  # PUT sem o campo mantém
+    assert dono.put(url, json={"nome": "Ana", "avisar_whatsapp": False}).json()["avisar_whatsapp"] is False
+    assert dono.put(url, json={"nome": "Ana"}).json()["avisar_whatsapp"] is False
 
 
 # --- eventos do empréstimo -----------------------------------------------------------------------
@@ -226,24 +228,74 @@ def test_pedido_criado_aprovado_e_recusado(simulador, dono, ana, banco):
     minha_conta(ana, telefone=TEL_CONTA_ANA, avisos_whatsapp=True)
     livro = novo_objeto(dono, "Dom Casmurro")
     cid = dono.comunidade_id
-    pedido = ana.post(f"/comunidade/objetos/{livro}/pedidos").json()["id"]
-    assert para(banco, TEL_VICTOR) == [f"ana quer pegar Dom Casmurro.\nVeja: {FRONT}/objetos/{livro}?comunidade={cid}" + RODAPE]
-    assert dono.post(f"/pedidos/{pedido}/aprovacao").status_code == 200
+    pedido = ana.post(f"/comunidade/objetos/{livro}/pedidos", json={"dias": 7}).json()["id"]
+    assert para(banco, TEL_VICTOR) == [f"ana quer pegar Dom Casmurro por 7 dias.\nVeja: {FRONT}/objetos/{livro}?comunidade={cid}" + RODAPE]
+    # a aprovação cria o empréstimo (revisão de 22/12): quem pediu recebe UMA mensagem, com o início
+    # e a data limite e o link do empréstimo; não recebe também o "registrou no Empresta Aí que te emprestou"
+    resposta = dono.post(f"/pedidos/{pedido}/aprovacao")
+    assert resposta.status_code == 200, resposta.json()
+    emprestimo = resposta.json()["emprestimo"]["id"]
     assert para(banco, TEL_CONTA_ANA) == [
-        f"Seu pedido para pegar Dom Casmurro foi aprovado por victor.\nVeja: {FRONT}/comunidade?comunidade={cid}" + RODAPE
+        "Seu pedido para pegar Dom Casmurro foi aprovado por victor. O empréstimo começa hoje: devolver até 09/11/2026."
+        f"\nVeja: {FRONT}/peguei-emprestado/{emprestimo}?comunidade={cid}" + RODAPE
     ]
-    outro = ana.post(f"/comunidade/objetos/{livro}/pedidos").json()["id"]
+    # o dono recebe o "Empréstimo registrado" de sempre
+    assert para(banco, TEL_VICTOR)[-1] == (
+        f"Empréstimo registrado: Dom Casmurro com ana, até 09/11/2026.\nVeja: {FRONT}/emprestimos/{emprestimo}?comunidade={cid}"
+        + RODAPE
+    )
+    outro = ana.post(f"/comunidade/objetos/{livro}/pedidos", json={"dias": 7}).json()["id"]
     assert dono.post(f"/pedidos/{outro}/recusa").status_code == 200
     assert para(banco, TEL_CONTA_ANA)[-1] == (
         f"Seu pedido para pegar Dom Casmurro foi recusado por victor.\nVeja: {FRONT}/comunidade?comunidade={cid}" + RODAPE
     )
     eventos = [m["evento"] for m in mensagens(banco)]
-    assert eventos == ["pedido_criado", "pedido_aprovado", "pedido_criado", "pedido_recusado"]
+    assert eventos == ["pedido_criado", "emprestimo_registrado", "pedido_aprovado", "pedido_criado", "pedido_recusado"]
+
+
+def test_aprovacao_com_data_que_nao_e_hoje(simulador, dono, ana, banco):
+    minha_conta(ana, telefone=TEL_CONTA_ANA, avisos_whatsapp=True)
+    livro = novo_objeto(dono, "Dom Casmurro")
+    pedido = ana.post(f"/comunidade/objetos/{livro}/pedidos", json={"dias": 7}).json()["id"]
+    resposta = dono.post(f"/pedidos/{pedido}/aprovacao", json={"data_emprestimo": "2026-10-30", "prazo_dias": 10})
+    assert resposta.status_code == 200, resposta.json()
+    emprestimo = resposta.json()["emprestimo"]["id"]
+    assert para(banco, TEL_CONTA_ANA) == [
+        "Seu pedido para pegar Dom Casmurro foi aprovado por victor. O empréstimo começa em 30/10/2026: devolver até 09/11/2026."
+        f"\nVeja: {FRONT}/peguei-emprestado/{emprestimo}?comunidade={dono.comunidade_id}" + RODAPE
+    ]
+
+
+def test_aprovacao_recusada_nao_avisa(simulador, dono, ana, banco):
+    minha_conta(dono, telefone=TEL_VICTOR, avisos_whatsapp=True)
+    minha_conta(ana, telefone=TEL_CONTA_ANA, avisos_whatsapp=True)
+    livro = novo_objeto(dono, "Dom Casmurro")
+    pedido = ana.post(f"/comunidade/objetos/{livro}/pedidos", json={"dias": 7}).json()["id"]
+    assert dono.post(f"/pedidos/{pedido}/aprovacao", json={"prazo_dias": 0}).status_code == 422
+    assert [m["evento"] for m in mensagens(banco)] == ["pedido_criado"]
+
+
+def test_registrar_do_pedido_antigo_avisa_como_registro(simulador, dono, ana, banco):
+    """O `POST /pedidos/{id}/emprestimo` (pedido antigo) segue com os avisos do registro comum."""
+    from conftest import na_comunidade
+
+    minha_conta(ana, telefone=TEL_CONTA_ANA, avisos_whatsapp=True)
+    livro = novo_objeto(dono, "Dom Casmurro")
+    pedido = ana.post(f"/comunidade/objetos/{livro}/pedidos", json={"dias": 7}).json()["id"]
+    with na_comunidade(banco, dono.comunidade_id) as cur:
+        cur.execute("UPDATE pedido_emprestimo SET situacao = 'Aprovado', respondido_em = now() WHERE id = %s", (pedido,))
+    resposta = dono.post(f"/pedidos/{pedido}/emprestimo")
+    assert resposta.status_code == 201, resposta.json()
+    emprestimo = resposta.json()["emprestimo"]["id"]
+    assert para(banco, TEL_CONTA_ANA) == [
+        "victor registrou no Empresta Aí que te emprestou Dom Casmurro. Devolver até 09/11/2026."
+        f"\nVeja: {FRONT}/peguei-emprestado/{emprestimo}?comunidade={dono.comunidade_id}" + RODAPE
+    ]
 
 
 def test_pedido_sem_avisos_do_dono_nao_enfileira(simulador, dono, ana, banco):
     livro = novo_objeto(dono, "Dom Casmurro")
-    ana.post(f"/comunidade/objetos/{livro}/pedidos")
+    ana.post(f"/comunidade/objetos/{livro}/pedidos", json={"dias": 7})
     assert mensagens(banco) == []
 
 

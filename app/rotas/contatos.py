@@ -184,7 +184,7 @@ def cadastrar(
             " RETURNING id, conta_id, nome, telefone, email, observacao, avisar_whatsapp,"
             " nome_exibido_contato(nome, conta_ligada_id) AS nome_exibido, nome_completo_ligado(conta_ligada_id) AS nome_completo",
             (acesso.conta_alvo, texto(dados.nome), _opcional(dados.telefone), _opcional(dados.email),
-             _opcional(dados.observacao), True if dados.avisar_whatsapp is None else dados.avisar_whatsapp),
+             _opcional(dados.observacao), bool(dados.avisar_whatsapp)),  # RN152: sem o campo = desmarcado
         )
         return _resumos(cur, [cur.fetchone()], agora, acesso)[0]
 

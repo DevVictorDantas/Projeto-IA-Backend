@@ -36,6 +36,7 @@ from app.nucleo.imagens import MSG_TAMANHO_FOTO, TAMANHO_MAXIMO_FOTO
 from app.servicos import ErroRegra
 from app.whatsapp import fila as fila_whatsapp
 from app.whatsapp.envio import ciclo_de_envio
+from app.whatsapp.lembretes import ciclo_de_lembretes
 from db.criar_banco import preparar_banco
 
 log = logging.getLogger("empresta_ai")
@@ -49,15 +50,16 @@ async def ciclo_de_vida(_: FastAPI):
         preparar_banco()
     except psycopg2.Error as erro:
         log.error("Não foi possível preparar o banco: %s", erro)
-    # Avisos pelo WhatsApp: entrega da fila em segundo plano, só com WHATSAPP_MODO simulador ou waha.
-    envio = None
+    # Avisos pelo WhatsApp: entrega da fila e lembretes de prazo e atraso (RN145–RN147) em segundo
+    # plano, só com WHATSAPP_MODO simulador ou waha.
+    tarefas = []
     if fila_whatsapp.modo() != "desligado":
-        envio = asyncio.create_task(ciclo_de_envio())
+        tarefas = [asyncio.create_task(ciclo_de_envio()), asyncio.create_task(ciclo_de_lembretes())]
     yield
-    if envio is not None:
-        envio.cancel()
+    for tarefa in tarefas:
+        tarefa.cancel()
         with contextlib.suppress(asyncio.CancelledError):
-            await envio
+            await tarefa
 
 
 # Documentação interativa (/docs, /redoc, /openapi.json): ligada por padrão; em produção,

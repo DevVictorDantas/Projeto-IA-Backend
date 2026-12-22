@@ -358,6 +358,27 @@ def alterar_minha_conta(
     return resumo_da_sessao(conexao, conta)
 
 
+LIMITE_AVISOS_DA_CONTA = 20
+
+
+@router.get("/eu/avisos-whatsapp")
+def meus_avisos_whatsapp(conta: ContaAtual, conexao: Annotated[Conexao, Depends(get_conexao)]) -> dict:
+    """"Minha conta": as últimas mensagens de saída do WhatsApp para o telefone da conta (com ou sem
+    o 9º dígito), mais novas primeiro, até 20 (logado, sem X-Comunidade). Sem telefone → itens [].
+    Nunca devolve o telefone."""
+    with conexao.cursor() as cur:
+        cur.execute("SELECT telefone FROM conta WHERE id = %s", (conta["id"],))
+        telefone = cur.fetchone()["telefone"]
+        if not telefone:
+            return {"itens": []}
+        cur.execute(
+            "SELECT id, evento, texto, situacao, criada_em, enviada_em, erro FROM mensagem_whatsapp"
+            " WHERE direcao = 'saida' AND telefone = ANY(%s) ORDER BY criada_em DESC, id DESC LIMIT %s",
+            (variantes_telefone(telefone), LIMITE_AVISOS_DA_CONTA),
+        )
+        return {"itens": cur.fetchall()}
+
+
 # ---------- alterar a própria senha (RN140) ----------
 
 MSG_INFORME_SENHA_ATUAL = "Informe a senha atual"

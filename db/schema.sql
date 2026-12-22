@@ -500,6 +500,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS pedido_pendente_unico ON pedido_emprestimo (ob
 CREATE INDEX IF NOT EXISTS pedido_objeto_idx ON pedido_emprestimo (objeto_id, pedido_em);
 CREATE INDEX IF NOT EXISTS pedido_conta_idx ON pedido_emprestimo (conta_id, pedido_em DESC);
 CREATE INDEX IF NOT EXISTS pedido_emprestimo_comunidade_idx ON pedido_emprestimo (comunidade_id);
+-- RN112 revista: por quantos dias quem pede quer usar (1 a 365, obrigatório em pedido novo, conferido
+-- na API) e recado opcional ao dono (até 200, sem espaços nas pontas). Pedidos antigos ficam nulos.
+ALTER TABLE pedido_emprestimo ADD COLUMN IF NOT EXISTS dias integer
+    CONSTRAINT pedido_dias_faixa CHECK (dias IS NULL OR dias BETWEEN 1 AND 365);
+ALTER TABLE pedido_emprestimo ADD COLUMN IF NOT EXISTS recado text
+    CONSTRAINT pedido_recado_tamanho CHECK (recado IS NULL OR char_length(recado) <= 200);
+-- FORA DA ESPEC (facilidade de uso, 22/12): empréstimo registrado a partir do pedido aprovado
+-- (POST /pedidos/{id}/emprestimo). Nulo = ainda não virou empréstimo; o empréstimo ligado cancelado
+-- conta como "não virou" e pode ser trocado. FK composta: o empréstimo é da mesma comunidade do pedido.
+ALTER TABLE pedido_emprestimo ADD COLUMN IF NOT EXISTS emprestimo_id uuid;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'pedido_emprestimo'::regclass
+                   AND conname = 'pedido_emprestimo_mesma_comunidade') THEN
+        ALTER TABLE pedido_emprestimo ADD CONSTRAINT pedido_emprestimo_mesma_comunidade
+            FOREIGN KEY (emprestimo_id, comunidade_id) REFERENCES emprestimo (id, comunidade_id)
+            ON DELETE SET NULL (emprestimo_id);
+    END IF;
+END $$;
 
 -- Convidado (quem pegou emprestado, ligado a um contato por código): acesso só à área "Peguei emprestado"
 -- da comunidade do contato. `contato` e `convite_contato` ficam sob RLS e a comunidade só é conhecida
@@ -609,6 +627,22 @@ CREATE TABLE IF NOT EXISTS whatsapp_descadastro (
     telefone text PRIMARY KEY,
     em       timestamptz NOT NULL DEFAULT now()
 );
+
+-- Lembretes já gerados: nunca repetir o mesmo (RN147). Fora do RLS, só ids.
+CREATE TABLE IF NOT EXISTS aviso_prazo (
+    emprestimo_id uuid NOT NULL,
+    tipo          text NOT NULL,          -- 'prazo_proximo' | 'atraso'
+    data_limite   date NOT NULL,          -- a data limite vigente quando foi gerado (renovar → novo lembrete)
+    numero        integer NOT NULL,       -- prazo_proximo: 1; atraso: 1, 2 ou 3
+    gerado_em     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (emprestimo_id, tipo, data_limite, numero),
+    CONSTRAINT aviso_prazo_tipo CHECK (tipo IN ('prazo_proximo', 'atraso'))
+);
+-- Empréstimo e papel de quem recebe cada aviso (rota GET /emprestimos/{id}/avisos-whatsapp).
+ALTER TABLE mensagem_whatsapp ADD COLUMN IF NOT EXISTS emprestimo_id uuid;   -- sem FK (fora do RLS)
+ALTER TABLE mensagem_whatsapp ADD COLUMN IF NOT EXISTS papel text;           -- 'dono' | 'quem_pegou' | 'quem_pediu' | NULL (menu)
+CREATE INDEX IF NOT EXISTS mensagem_whatsapp_emprestimo_idx ON mensagem_whatsapp (emprestimo_id, criada_em) WHERE emprestimo_id IS NOT NULL;
+ALTER TABLE contato ALTER COLUMN avisar_whatsapp SET DEFAULT false;            -- RN152 (contatos antigos não mudam)
 
 -- Telefone normalizado como em app/whatsapp/telefone.py: só dígitos; com 10 ou 11 dígitos (DDD +
 -- número), acrescenta o DDI 55; vazio = NULL.
@@ -808,5 +842,22 @@ BEGIN
     END LOOP;
     PERFORM set_config('app.comunidade_id', coalesce(anterior, ''), true);
 END $$;
+
+-- WhatsApp: travas de envio, situação do canal e mensagens recebidas já tratadas (RN138, RN148, RN153).
+-- Fila: a mensagem só sai depois de proxima_tentativa_em (esperas entre tentativas e limite por número).
+ALTER TABLE mensagem_whatsapp ADD COLUMN IF NOT EXISTS proxima_tentativa_em timestamptz NOT NULL DEFAULT now();
+-- Situação do canal (uma linha só, id = 1)
+CREATE TABLE IF NOT EXISTS whatsapp_canal (
+    id            integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    situacao      text NOT NULL DEFAULT 'desconhecida',  -- status do WAHA: WORKING, STOPPED, FAILED, SCAN_QR_CODE, STARTING...
+    pausado_ate   timestamptz,                           -- bloqueio do WhatsApp (429/463/475): não envia até lá
+    atualizado_em timestamptz NOT NULL DEFAULT now()
+);
+-- Mensagens recebidas já tratadas (o WAHA pode reenviar o webhook): RN153. Apagadas depois de 7 dias.
+CREATE TABLE IF NOT EXISTS whatsapp_entrada_vista (
+    id text PRIMARY KEY,
+    em timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS whatsapp_entrada_vista_em_idx ON whatsapp_entrada_vista (em);
 
 COMMIT;

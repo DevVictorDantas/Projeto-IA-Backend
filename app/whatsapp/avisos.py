@@ -12,16 +12,22 @@ Destinatários:
 Não devolução não gera aviso (assunto delicado).
 """
 
+from datetime import date
 from uuid import UUID
 
-from app.nucleo.datas import fmt
+from app.nucleo.datas import dias, fmt
 from app.whatsapp import fila
 from app.whatsapp.telefone import normalizar
 
 RODAPE = "\n\nResponda MENU para ver as opções."
 
+# Papel de quem recebe (coluna mensagem_whatsapp.papel).
+DONO = "dono"
+QUEM_PEGOU = "quem_pegou"
+QUEM_PEDIU = "quem_pediu"
+
 SQL_EMPRESTIMO = (
-    "SELECT e.id, e.comunidade_id, e.conta_id, e.contato_id, e.data_limite, o.nome AS objeto,"
+    "SELECT e.id, e.comunidade_id, e.conta_id, e.contato_id, e.data_emprestimo, e.data_limite, o.nome AS objeto,"
     " nome_exibido_contato(c.nome, c.conta_ligada_id) AS contato, c.telefone AS contato_telefone, c.avisar_whatsapp, c.conta_ligada_id,"
     " cl.telefone AS ligada_telefone, cl.avisos_whatsapp AS ligada_avisos,"
     " d.username AS dono, d.telefone AS dono_telefone, d.avisos_whatsapp AS dono_avisos"
@@ -33,11 +39,13 @@ SQL_EMPRESTIMO = (
 )
 
 SQL_PEDIDO = (
-    "SELECT p.id, p.comunidade_id, p.objeto_id, p.situacao::text AS situacao, o.nome AS objeto,"
+    "SELECT p.id, p.comunidade_id, p.objeto_id, p.situacao::text AS situacao, p.dias, p.recado, o.nome AS objeto,"
     " q.username AS quem, q.telefone AS quem_telefone, q.avisos_whatsapp AS quem_avisos,"
-    " d.username AS dono, d.telefone AS dono_telefone, d.avisos_whatsapp AS dono_avisos"
+    " d.username AS dono, d.telefone AS dono_telefone, d.avisos_whatsapp AS dono_avisos,"
+    " pe.id AS emprestimo_id, pe.data_emprestimo, pe.data_limite"
     " FROM pedido_emprestimo p JOIN objeto o ON o.id = p.objeto_id"
     " JOIN conta q ON q.id = p.conta_id JOIN conta d ON d.id = o.conta_id"
+    " LEFT JOIN emprestimo pe ON pe.id = p.emprestimo_id AND pe.cancelado_em IS NULL"
     " WHERE p.id = %s"
 )
 
@@ -73,23 +81,28 @@ def _veja_quem_pegou(e: dict) -> list[str]:
     return [f"Veja: {fila.link(f'/peguei-emprestado/{e["id"]}', e['comunidade_id'])}"]
 
 
-def _enviar(cur, telefone: str | None, texto: str, evento: str) -> None:
+def _enviar(cur, telefone: str | None, texto: str, evento: str, emprestimo_id=None, papel: str | None = None) -> bool:
+    """Enfileira se há telefone; devolve True se a mensagem entrou na fila."""
     if telefone:
-        fila.enfileirar(cur, telefone, texto, evento)
+        return fila.enfileirar(cur, telefone, texto, evento, emprestimo_id=emprestimo_id, papel=papel)
+    return False
 
 
-def emprestimo_registrado(cur, emprestimo_id: UUID) -> None:
-    """Empréstimo registrado: avisa quem pegou e o dono."""
+def emprestimo_registrado(cur, emprestimo_id: UUID, avisar_quem_pegou: bool = True) -> None:
+    """Empréstimo registrado: avisa quem pegou e o dono. Na aprovação do pedido (que cria o
+    empréstimo), `avisar_quem_pegou=False`: quem pediu recebe só o aviso da aprovação."""
     e = _emprestimo(cur, emprestimo_id)
     if e is None:
         return
     data = fmt(e["data_limite"])
     _enviar(
         cur,
-        _quem_pegou(e),
+        _quem_pegou(e) if avisar_quem_pegou else None,
         _texto(f"{e['dono']} registrou no Empresta Aí que te emprestou {e['objeto']}. Devolver até {data}.",
                *_veja_quem_pegou(e)),
         "emprestimo_registrado",
+        e["id"],
+        QUEM_PEGOU,
     )
     _enviar(
         cur,
@@ -97,6 +110,8 @@ def emprestimo_registrado(cur, emprestimo_id: UUID) -> None:
         _texto(f"Empréstimo registrado: {e['objeto']} com {e['contato']}, até {data}.",
                f"Veja: {fila.link(f'/emprestimos/{e["id"]}', e['comunidade_id'])}"),
         "emprestimo_registrado",
+        e["id"],
+        DONO,
     )
 
 
@@ -111,6 +126,8 @@ def emprestimo_renovado(cur, emprestimo_id: UUID) -> None:
         _texto(f"{e['dono']} renovou o empréstimo de {e['objeto']}. Nova data limite: {fmt(e['data_limite'])}.",
                *_veja_quem_pegou(e)),
         "emprestimo_renovado",
+        e["id"],
+        QUEM_PEGOU,
     )
 
 
@@ -125,6 +142,8 @@ def devolucao_informada(cur, emprestimo_id: UUID) -> None:
         _texto(f"{e['contato']} informou que devolveu {e['objeto']}. Confirme em "
                f"{fila.link(f'/emprestimos/{e["id"]}', e['comunidade_id'])}."),
         "devolucao_informada",
+        e["id"],
+        DONO,
     )
 
 
@@ -133,7 +152,8 @@ def devolucao_confirmada(cur, emprestimo_id: UUID) -> None:
     e = _emprestimo(cur, emprestimo_id)
     if e is None:
         return
-    _enviar(cur, _quem_pegou(e), _texto(f"Devolução de {e['objeto']} confirmada. Obrigado!"), "devolucao_confirmada")
+    _enviar(cur, _quem_pegou(e), _texto(f"Devolução de {e['objeto']} confirmada. Obrigado!"), "devolucao_confirmada",
+            e["id"], QUEM_PEGOU)
 
 
 def emprestimo_cancelado(cur, emprestimo_id: UUID) -> None:
@@ -142,7 +162,7 @@ def emprestimo_cancelado(cur, emprestimo_id: UUID) -> None:
     if e is None:
         return
     _enviar(cur, _quem_pegou(e), _texto(f"O empréstimo de {e['objeto']} foi cancelado por {e['dono']}."),
-            "emprestimo_cancelado")
+            "emprestimo_cancelado", e["id"], QUEM_PEGOU)
 
 
 def _pedido(cur, pedido_id: UUID) -> dict | None:
@@ -157,25 +177,36 @@ def pedido_criado(cur, pedido_id: UUID) -> None:
     p = _pedido(cur, pedido_id)
     if p is None:
         return
-    _enviar(
-        cur,
-        _dono(p),
-        _texto(f"{p['quem']} quer pegar {p['objeto']}.",
-               f"Veja: {fila.link(f'/objetos/{p["objeto_id"]}', p['comunidade_id'])}"),
-        "pedido_criado",
-    )
+    # RN134 revista: "<quem> quer pegar <objeto> por <N dias>.", o recado (se houver) e o link.
+    # Pedido antigo, sem dias, mantém a frase de antes.
+    frase = f"{p['quem']} quer pegar {p['objeto']}"
+    linhas = [f"{frase} por {dias(p['dias'])}." if p["dias"] is not None else f"{frase}."]
+    if p["recado"]:
+        linhas.append(f'Recado: "{p["recado"]}"')
+    linhas.append(f"Veja: {fila.link(f'/objetos/{p["objeto_id"]}', p['comunidade_id'])}")
+    _enviar(cur, _dono(p), _texto(*linhas), "pedido_criado", papel=DONO)
 
 
-def pedido_respondido(cur, pedido_id: UUID) -> None:
-    """Pedido aprovado ou recusado: avisa quem pediu (evento pedido_aprovado / pedido_recusado)."""
+def pedido_respondido(cur, pedido_id: UUID, hoje: date | None = None) -> None:
+    """Pedido aprovado ou recusado: avisa quem pediu (evento pedido_aprovado / pedido_recusado).
+
+    Aprovado com empréstimo (a aprovação já cria o empréstimo, revisão de 22/12): uma mensagem só,
+    com o início ("hoje" quando a data do empréstimo é `hoje`, senão "em DD/MM/AAAA"), a data limite
+    e o link do empréstimo em "Peguei emprestado"."""
     p = _pedido(cur, pedido_id)
     if p is None or p["situacao"] not in ("Aprovado", "Recusado"):
         return
     palavra = "aprovado" if p["situacao"] == "Aprovado" else "recusado"
-    _enviar(
-        cur,
-        p["quem_telefone"] if p["quem_avisos"] else None,
-        _texto(f"Seu pedido para pegar {p['objeto']} foi {palavra} por {p['dono']}.",
-               f"Veja: {fila.link('/comunidade', p['comunidade_id'])}"),
-        f"pedido_{palavra}",
-    )
+    frase = f"Seu pedido para pegar {p['objeto']} foi {palavra} por {p['dono']}."
+    emprestimo_id, papel = None, QUEM_PEDIU
+    if palavra == "aprovado" and p["emprestimo_id"] is not None:
+        emprestimo_id, papel = p["emprestimo_id"], QUEM_PEGOU
+        inicio = "hoje" if p["data_emprestimo"] == hoje else f"em {fmt(p['data_emprestimo'])}"
+        linhas = [
+            f"{frase} O empréstimo começa {inicio}: devolver até {fmt(p['data_limite'])}.",
+            f"Veja: {fila.link(f'/peguei-emprestado/{p["emprestimo_id"]}', p['comunidade_id'])}",
+        ]
+    else:
+        linhas = [frase, f"Veja: {fila.link('/comunidade', p['comunidade_id'])}"]
+    _enviar(cur, p["quem_telefone"] if p["quem_avisos"] else None, _texto(*linhas), f"pedido_{palavra}",
+            emprestimo_id, papel)

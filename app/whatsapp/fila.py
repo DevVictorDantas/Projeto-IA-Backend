@@ -57,7 +57,15 @@ def recadastrar(cur, numero: str) -> None:
 # ---------- fila ----------
 
 
-def enfileirar(cur, telefone: str, texto: str, evento: str, direcao: str = "saida") -> None:
+def enfileirar(
+    cur,
+    telefone: str,
+    texto: str,
+    evento: str,
+    direcao: str = "saida",
+    emprestimo_id: UUID | None = None,
+    papel: str | None = None,
+) -> bool:
     """Insere uma mensagem na fila mensagem_whatsapp, na transação do cursor.
 
     - Em modo "desligado" não faz nada.
@@ -67,24 +75,29 @@ def enfileirar(cur, telefone: str, texto: str, evento: str, direcao: str = "said
     - direcao "entrada": registro da palavra-chave recebida (situacao Recebida, nunca enviada);
       não olha o descadastro (o SAIR/VOLTAR também é gravado).
     evento: nome curto do motivo (ex.: "emprestimo_registrado", "menu").
+    emprestimo_id / papel: o empréstimo do aviso e quem o recebe ("dono", "quem_pegou",
+    "quem_pediu"); None nas mensagens do menu. Servem à lista de avisos do empréstimo.
+    Devolve True se a mensagem entrou na fila.
     """
     if modo() == "desligado":
-        return
+        return False
     numero = normalizar(telefone)
     if not numero:
-        return
+        return False
     if direcao == "saida":
         if descadastrado(cur, numero):
-            return
+            return False
         situacao = "Pendente"
     elif direcao == "entrada":
         situacao = "Recebida"
     else:
         raise ValueError("direcao deve ser 'saida' ou 'entrada'")
     cur.execute(
-        "INSERT INTO mensagem_whatsapp (telefone, texto, direcao, evento, situacao) VALUES (%s, %s, %s, %s, %s)",
-        (numero, texto, direcao, evento, situacao),
+        "INSERT INTO mensagem_whatsapp (telefone, texto, direcao, evento, situacao, emprestimo_id, papel)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (numero, texto, direcao, evento, situacao, emprestimo_id, papel),
     )
+    return True
 
 
 # ---------- quem é o dono do número ----------
